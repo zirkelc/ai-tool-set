@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.7.1](https://github.com/zirkelc/ai-tool-set/compare/v2.7.0...v2.7.1) (2026-12-02)
+
+
+### Documentation
+
+* use a common badge row and link related packages in the README header ([ef4d2d3](https://github.com/zirkelc/ai-tool-set/commit/ef4d2d3a325dc4232789eaffcbb9355a38c1a6c8))
+
 ## [2.7.0](https://github.com/zirkelc/ai-tool-set/compare/v2.6.0...v2.7.0) (2026-11-04)
 
 
