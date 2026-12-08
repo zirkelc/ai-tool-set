@@ -1152,6 +1152,130 @@ describe('immutable toolset', () => {
       expect(activeTools).toEqual(['calc', 'edit']);
     });
 
+    test('should report the details of activate and deactivate', () => {
+      // Arrange
+      const toolSet = createToolSet({ tools: TOOLS })
+        .deactivate(['cancel', 'edit'], { reason: 'Read-only mode', details: { retryAfter: 60 } })
+        .activate('edit', { details: { maxResults: 100 } });
+
+      // Act
+      const { toolStatus } = toolSet.inferTools();
+
+      // Assert
+      expect(toolStatus.cancel).toStrictEqual({
+        active: false,
+        rule: 'deactivate',
+        dynamic: false,
+        reason: 'Read-only mode',
+        details: { retryAfter: 60 },
+      });
+      expect(toolStatus.edit).toStrictEqual({
+        active: true,
+        rule: 'activate',
+        dynamic: false,
+        details: { maxResults: 100 },
+      });
+    });
+
+    test('should take the details from an object that a predicate returns', () => {
+      // Arrange
+      const details = { upgradeUrl: '/pricing', plans: ['pro'] };
+      const toolSet = createToolSet({ tools: TOOLS })
+        .activateWhen('cancel', () => ({ active: false, reason: 'Admins only', details }))
+        .deactivateWhen('edit', () => ({ active: true, details: { maxResults: 100 } }));
+
+      // Act
+      const { toolStatus } = toolSet.inferTools();
+
+      // Assert
+      expect(toolStatus.cancel).toStrictEqual({
+        active: false,
+        rule: 'activateWhen',
+        dynamic: true,
+        reason: 'Admins only',
+        details: { upgradeUrl: '/pricing', plans: ['pro'] },
+      });
+      expect(toolStatus.cancel.details).toBe(details);
+      expect(toolStatus.edit).toStrictEqual({
+        active: true,
+        rule: 'deactivateWhen',
+        dynamic: true,
+        details: { maxResults: 100 },
+      });
+    });
+
+    test('should prefer the details of the object over the details of the options', () => {
+      // Arrange
+      const toolSet = createToolSet({ tools: TOOLS })
+        .activateWhen('cancel', () => ({ active: false, details: 'From the predicate' }), {
+          details: 'From the options',
+        })
+        .activateWhen('edit', () => ({ active: false, reason: 'Admins only' }), { details: 'From the options' })
+        .deactivateWhen('plain', () => true, { details: 'From the options' });
+
+      // Act
+      const { toolStatus } = toolSet.inferTools();
+
+      // Assert
+      expect(toolStatus.cancel.details).toBe('From the predicate');
+      expect(toolStatus.edit.details).toBe('From the options');
+      expect(toolStatus.plain.details).toBe('From the options');
+    });
+
+    test('should keep details that are null or false', () => {
+      // Arrange
+      const toolSet = createToolSet({ tools: TOOLS })
+        .activateWhen('cancel', () => ({ active: true, details: null }), { details: 'From the options' })
+        .deactivate('edit', { details: false });
+
+      // Act
+      const { toolStatus } = toolSet.inferTools();
+
+      // Assert
+      expect(toolStatus.cancel.details).toBe(null);
+      expect(toolStatus.edit.details).toBe(false);
+    });
+
+    test('should give the same status without details', () => {
+      // Arrange
+      const toolSet = createToolSet({ tools: TOOLS })
+        .deactivate('cancel', { reason: 'Read-only mode' })
+        .activateWhen('edit', () => ({ active: false, reason: 'Admins only' }))
+        .deactivateWhen('archive', () => ({ active: true, details: undefined }));
+
+      // Act
+      const { toolStatus } = toolSet.inferTools();
+
+      // Assert
+      expect(toolStatus.plain).toStrictEqual({ active: true, rule: 'default', dynamic: false });
+      expect(toolStatus.cancel).toStrictEqual({
+        active: false,
+        rule: 'deactivate',
+        dynamic: false,
+        reason: 'Read-only mode',
+      });
+      expect(toolStatus.edit).toStrictEqual({
+        active: false,
+        rule: 'activateWhen',
+        dynamic: true,
+        reason: 'Admins only',
+      });
+      expect(toolStatus.archive).toStrictEqual({ active: true, rule: 'deactivateWhen', dynamic: true });
+    });
+
+    test('should take the details from the last entry, and drop them when that entry has none', () => {
+      // Arrange
+      const toolSet = createToolSet({ tools: TOOLS })
+        .deactivate('cancel', { details: { retryAfter: 60 } })
+        .activateWhen('cancel', () => true);
+
+      // Act
+      const { toolStatus } = toolSet.inferTools();
+
+      // Assert
+      expect(toolStatus.cancel).toStrictEqual({ active: true, rule: 'activateWhen', dynamic: true });
+    });
+
     test('should keep reasons in a clone', () => {
       // Arrange
       const toolSet = createToolSet({ tools: TOOLS }).deactivate('cancel', { reason: 'Read-only mode' });

@@ -8,6 +8,7 @@ export {
   type InferAllTools,
   type InferConditionalTools,
   type InferInactiveTools,
+  type InferToolDetails,
   type InferToolSet,
   type InferToolSetContext,
   type InferToolsInput,

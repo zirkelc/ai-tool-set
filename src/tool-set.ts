@@ -27,7 +27,7 @@ type InferUIMessage<TOOLS extends ToolRecord> = UIMessage<unknown, any, InferUIT
 
 /** Infer the raw tool record from a ToolRecord or ToolSet instance. */
 export type InferToolSet<TOOLSET extends ToolRecord | AnyToolSet> =
-  TOOLSET extends ImmutableToolSet<infer TOOLS, any, any, any, any, any, any>
+  TOOLSET extends ImmutableToolSet<infer TOOLS, any, any, any, any, any, any, any>
     ? TOOLS
     : TOOLSET extends MutableToolSet<infer TOOLS, any, any, any>
       ? TOOLS
@@ -40,7 +40,7 @@ export type InferUIToolSet<TOOLSET extends ToolRecord | AnyToolSet> = {
 
 /** Infer the `TOOLSET_CONTEXT` type parameter (the `toolSetContext` of `inferTools()`) from a ToolSet instance. */
 export type InferToolSetContext<TOOLSET extends AnyToolSet> =
-  TOOLSET extends ImmutableToolSet<any, any, infer TOOLSET_CONTEXT, any, any, any, any>
+  TOOLSET extends ImmutableToolSet<any, any, infer TOOLSET_CONTEXT, any, any, any, any, any>
     ? TOOLSET_CONTEXT
     : TOOLSET extends MutableToolSet<any, any, infer TOOLSET_CONTEXT, any>
       ? TOOLSET_CONTEXT
@@ -52,7 +52,7 @@ export type InferToolSetContext<TOOLSET extends AnyToolSet> =
  * Returns `never` for MutableToolSet (cannot be determined at compile time).
  */
 export type InferActiveTools<TOOLSET extends AnyToolSet> =
-  TOOLSET extends ImmutableToolSet<any, any, any, any, infer A, any, any> ? A : never;
+  TOOLSET extends ImmutableToolSet<any, any, any, any, infer A, any, any, any> ? A : never;
 
 /**
  * Extract tool names that are statically inactive on an ImmutableToolSet instance.
@@ -60,7 +60,7 @@ export type InferActiveTools<TOOLSET extends AnyToolSet> =
  * Returns `never` for MutableToolSet (cannot be determined at compile time).
  */
 export type InferInactiveTools<TOOLSET extends AnyToolSet> =
-  TOOLSET extends ImmutableToolSet<any, any, any, any, any, infer D, any> ? D : never;
+  TOOLSET extends ImmutableToolSet<any, any, any, any, any, infer D, any, any> ? D : never;
 
 /**
  * Extract tool names whose state is known only at `inferTools()` time, because a predicate
@@ -68,7 +68,7 @@ export type InferInactiveTools<TOOLSET extends AnyToolSet> =
  * Returns all tool names for MutableToolSet, since its state cannot be determined at compile time.
  */
 export type InferConditionalTools<TOOLSET extends AnyToolSet> =
-  TOOLSET extends ImmutableToolSet<any, any, any, any, any, any, infer C>
+  TOOLSET extends ImmutableToolSet<any, any, any, any, any, any, infer C, any>
     ? C
     : TOOLSET extends MutableToolSet<infer TOOLS, any, any, any>
       ? keyof TOOLS & string
@@ -79,6 +79,16 @@ export type InferConditionalTools<TOOLSET extends AnyToolSet> =
  * Works for both ImmutableToolSet and MutableToolSet since the tool record is statically known.
  */
 export type InferAllTools<TOOLSET extends AnyToolSet> = keyof InferToolSet<TOOLSET> & string;
+
+/**
+ * Extract the type of the `details` of each tool from a ToolSet instance: the type of `toolStatus[name].details`
+ * when the status has details. `never` means that the last entry of the tool has no details.
+ * Returns `unknown` for each tool of a MutableToolSet, since its state cannot be determined at compile time.
+ */
+export type InferToolDetails<TOOLSET extends AnyToolSet> =
+  TOOLSET extends ImmutableToolSet<any, any, any, any, any, any, any, infer DETAILS>
+    ? { [K in InferAllTools<TOOLSET>]: DETAILS[K] }
+    : { [K in InferAllTools<TOOLSET>]: unknown };
 
 /**
  * Input passed to `inferTools()` and to activation predicates and approval resolvers.
@@ -97,11 +107,19 @@ export type InferToolsInput<
   toolSetContext?: TOOLSET_CONTEXT;
 };
 
-/** The status that a predicate can return in place of a boolean. It states the tool status directly, in both methods. */
-export type ActivationResult = {
+/**
+ * The status that a predicate can return in place of a boolean. It states the tool status directly, in both methods.
+ *
+ * @typeParam DETAILS — the type of `details`. Defaults to `never` (a result without details), so that a predicate
+ *   typed with `ActivationResult` keeps the details type of the tool. Use `ActivationResult<unknown>` for details
+ *   of any type.
+ */
+export type ActivationResult<DETAILS = never> = {
   active: boolean;
   /** Wins over the reason of the activation options. */
   reason?: string;
+  /** Extra data of the result, returned in `toolStatus`. Wins over the details of the activation options. */
+  details?: DETAILS;
 };
 
 /**
@@ -114,24 +132,85 @@ type ActivationPredicate<
   MESSAGE extends MessageType = UIMessage,
   TOOLSET_CONTEXT extends Record<string, unknown> = Record<string, unknown>,
   RUNTIME_CONTEXT extends Record<string, unknown> = Record<string, unknown>,
-> = (
-  input: InferToolsInput<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>,
-) => boolean | undefined | ActivationResult;
+  RESULT extends ActivationPredicateResult = ActivationPredicateResult,
+> = (input: InferToolsInput<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>) => RESULT;
 
-/** Options for the activation methods (`activate`, `deactivate`, `activateWhen`, `deactivateWhen`). */
-export type ActivationOptions = {
+/** What an activation predicate can return. */
+type ActivationPredicateResult = boolean | undefined | ActivationResult<unknown>;
+
+/** The predicates of the record form of `activateWhen`/`deactivateWhen`, one per tool name. */
+type ActivationPredicateRecord<
+  TOOLS extends ToolRecord,
+  MESSAGE extends MessageType,
+  TOOLSET_CONTEXT extends Record<string, unknown>,
+  RUNTIME_CONTEXT extends Record<string, unknown>,
+> = object & { [K in keyof TOOLS & string]?: ActivationPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT> };
+
+/** Makes a key of a predicate record that is not a tool name a type error. */
+type UnknownKeys<RECORD, TOOLS extends ToolRecord> = { [K in Exclude<keyof RECORD, keyof TOOLS>]: never };
+
+/**
+ * Maps a tool name to the type of the details of its last activation entry. The map itself is the most general
+ * one: each tool has details of type `unknown`. It is the default when the type cannot be known, for example
+ * for a mutable tool set.
+ */
+type DetailsMap = Record<string, unknown>;
+
+/** The details map of a new tool set: no tool has an entry, so no tool has details. */
+type NoDetails<TOOLS extends ToolRecord> = { [K in keyof TOOLS & string]: never };
+
+/** Replace the details of the tools in `VALUES` and keep the details of the other tools (last-call wins). */
+type SetDetails<DETAILS extends DetailsMap, VALUES extends DetailsMap> = {
+  [K in keyof DETAILS | keyof VALUES]: K extends keyof VALUES
+    ? VALUES[K]
+    : K extends keyof DETAILS
+      ? DETAILS[K]
+      : never;
+};
+
+/**
+ * The details type of a predicate result: the `details` of each object in the result, or `never` for a boolean
+ * or an object without details. Distributes over a union, so each return statement adds its own type.
+ */
+type InferResultDetails<RESULT> = RESULT extends object
+  ? 'details' extends keyof RESULT
+    ? Exclude<RESULT['details'], undefined>
+    : never
+  : never;
+
+/** The details type of each predicate in a predicate record, together with the details of the options. */
+type InferPredicateRecordDetails<PREDICATES, OPTION_DETAILS> = {
+  [K in keyof PREDICATES & string]:
+    | (PREDICATES[K] extends (...args: any) => infer RESULT ? InferResultDetails<RESULT> : never)
+    | OPTION_DETAILS;
+};
+
+/**
+ * Options for the activation methods (`activate`, `deactivate`, `activateWhen`, `deactivateWhen`).
+ *
+ * @typeParam DETAILS — the type of `details`. Defaults to `never` (options without details), so that options typed
+ *   with `ActivationOptions` keep the details type of the tool. Use `ActivationOptions<unknown>` for details of
+ *   any type.
+ */
+export type ActivationOptions<DETAILS = never> = {
   /**
    * Why the tool is active or inactive, for example to tell the model why it cannot use a tool.
    * Returned in `toolStatus` when this entry decides the state of the tool.
    */
   reason?: string;
+  /** Extra data of the entry, of any type. Returned in `toolStatus` when this entry decides the state of the tool. */
+  details?: DETAILS;
 };
 
 /** The entry that decided the activation state of a tool. `'default'` means that the tool has no entry. */
 export type ActivationRule = 'default' | 'activate' | 'deactivate' | 'activateWhen' | 'deactivateWhen';
 
-/** The resolved status of one tool, returned per tool in `toolStatus`. */
-export type ToolStatus = {
+/**
+ * The resolved status of one tool, returned per tool in `toolStatus`.
+ *
+ * @typeParam DETAILS — the type of `details` (defaults to `unknown`)
+ */
+export type ToolStatus<DETAILS = unknown> = {
   /** Same result as `activeTools`. */
   active: boolean;
   /** The method of the entry that decided the state. */
@@ -140,13 +219,16 @@ export type ToolStatus = {
   dynamic: boolean;
   /** The reason of the deciding entry, if it has one. */
   reason?: string;
+  /** The details of the deciding entry, if it has them. */
+  details?: DETAILS;
 };
 
 type StoredActivationEntry = {
   toolName: string;
-  resolve: (input: InferToolsInput<any, any, any, any>) => ActivationResult;
+  resolve: (input: InferToolsInput<any, any, any, any>) => ActivationResult<unknown>;
   rule: Exclude<ActivationRule, 'default'>;
   reason?: string;
+  details?: unknown;
 };
 
 /** True when a predicate decides the state at `inferTools()` time. */
@@ -287,10 +369,16 @@ type ResolvedToolApproval<
     | SingleToolApprovalFunction<InferToolInput<TOOLS[K]>, InferToolContext<TOOLS[K]>, RUNTIME_CONTEXT>;
 };
 
-/** Resolved tools, active tool names, approval record, choice, and order returned by `inferTools()`. */
+/**
+ * Resolved tools, active tool names, approval record, choice, and order returned by `inferTools()`.
+ *
+ * @typeParam DETAILS — maps a tool name to the type of its details in `toolStatus`. Defaults to `unknown` for
+ *   each tool.
+ */
 export type ResolvedToolSet<
   TOOLS extends ToolRecord,
   RUNTIME_CONTEXT extends Record<string, unknown> = Record<string, unknown>,
+  DETAILS extends DetailsMap = DetailsMap,
 > = {
   tools: TOOLS;
   activeTools: Array<keyof TOOLS & string>;
@@ -310,11 +398,11 @@ export type ResolvedToolSet<
    * The status of each tool: whether it is active, which entry decided it, and the reason of that entry.
    * Not an AI SDK option. The AI SDK ignores it when the result is spread into the call options.
    */
-  toolStatus: { [K in keyof TOOLS & string]: ToolStatus };
+  toolStatus: { [K in keyof TOOLS & string]: ToolStatus<DETAILS[K]> };
 };
 
 /** Union of both toolset classes for type utility constraints. */
-export type AnyToolSet = ImmutableToolSet<any, any, any, any, any, any, any> | MutableToolSet<any, any, any, any>;
+export type AnyToolSet = ImmutableToolSet<any, any, any, any, any, any, any, any> | MutableToolSet<any, any, any, any>;
 
 /**
  * Derive a parameter type that accepts both immutable and mutable variants of an existing tool set.
@@ -322,7 +410,8 @@ export type AnyToolSet = ImmutableToolSet<any, any, any, any, any, any, any> | M
  * `createToolSet({ tools })` returns an `ImmutableToolSet`, while `.clone({ mutable: true })`
  * returns a structurally distinct `MutableToolSet`. Helpers written against `typeof baseToolSet`
  * directly cannot accept the cloned mutable instance — `ToolSet<typeof baseToolSet>` resolves
- * to a union of both flavors and infers the source's type parameters.
+ * to a union of both flavors and infers the source's type parameters. The details of each tool are
+ * `unknown` in it, so that a helper also accepts the source after a call that adds details.
  *
  * @example Accept either flavor in a helper function
  * ```ts
@@ -350,11 +439,20 @@ export type ToolSet<TOOLSET extends AnyToolSet> =
     infer CONDITIONAL
   >
     ?
-        | ImmutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT, ACTIVATED, DEACTIVATED, CONDITIONAL>
+        | ImmutableToolSet<
+            TOOLS,
+            MESSAGE,
+            TOOLSET_CONTEXT,
+            RUNTIME_CONTEXT,
+            ACTIVATED,
+            DEACTIVATED,
+            CONDITIONAL,
+            DetailsMap
+          >
         | MutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>
     : TOOLSET extends MutableToolSet<infer TOOLS, infer MESSAGE, infer TOOLSET_CONTEXT, infer RUNTIME_CONTEXT>
       ?
-          | ImmutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT, any, any, any>
+          | ImmutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT, any, any, any, any>
           | MutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>
       : never;
 
@@ -380,17 +478,22 @@ const assertKnownToolChoice = (tools: ToolRecord, toolChoice: ToolChoice<any> | 
   if (typeof toolChoice === 'object' && toolChoice.type === 'tool') assertKnownTools(tools, [toolChoice.toolName]);
 };
 
-/** Read the reason from activation options, and throw if the options are not an object or the reason is not a string. */
-const toReason = (options: ActivationOptions | undefined): string | undefined => {
-  if (options === undefined) return undefined;
+/**
+ * Read the reason and the details from activation options, and throw if the options are not an object or the
+ * reason is not a string. The details can have any type.
+ */
+const toEntryOptions = (
+  options: ActivationOptions<unknown> | undefined,
+): Pick<StoredActivationEntry, 'reason' | 'details'> => {
+  if (options === undefined) return {};
   if (typeof options !== 'object' || options === null) {
     throw new Error('Activation options must be an object');
   }
-  const reason = options.reason;
+  const { reason, details } = options;
   if (reason !== undefined && typeof reason !== 'string') {
     throw new Error('Activation reason must be a string');
   }
-  return reason;
+  return { reason, details };
 };
 
 /**
@@ -398,9 +501,9 @@ const toReason = (options: ActivationOptions | undefined): string | undefined =>
  * `deactivateWhen`, and an object is used as-is after validation.
  */
 const toActivationResult = (
-  value: boolean | undefined | ActivationResult,
+  value: boolean | undefined | ActivationResult<unknown>,
   rule: 'activateWhen' | 'deactivateWhen',
-): ActivationResult => {
+): ActivationResult<unknown> => {
   if (typeof value !== 'object' || value === null) {
     return { active: rule === 'activateWhen' ? Boolean(value) : !value };
   }
@@ -420,8 +523,8 @@ const toActivationResult = (
 const toActivationEntries = (
   rule: 'activateWhen' | 'deactivateWhen',
   nameOrPredicates: string | Partial<Record<string, ActivationPredicate<any, any, any, any>>>,
-  predicateOrOptions?: ActivationPredicate<any, any, any, any> | ActivationOptions,
-  options?: ActivationOptions,
+  predicateOrOptions?: ActivationPredicate<any, any, any, any> | ActivationOptions<unknown>,
+  options?: ActivationOptions<unknown>,
 ): Array<StoredActivationEntry> => {
   const single = typeof nameOrPredicates === 'string';
   if (!single && options !== undefined) {
@@ -430,13 +533,15 @@ const toActivationEntries = (
   const entries: Array<[string, unknown]> = single
     ? [[nameOrPredicates, predicateOrOptions]]
     : Object.entries(nameOrPredicates).filter(([, pred]) => pred != null);
-  const reason = toReason(single ? options : (predicateOrOptions as ActivationOptions | undefined));
+  const { reason, details } = toEntryOptions(
+    single ? options : (predicateOrOptions as ActivationOptions<unknown> | undefined),
+  );
   return entries.map(([name, pred]) => {
     if (typeof pred !== 'function') {
       throw new Error(`Predicate for tool "${name}" must be a function`);
     }
     const predicate = pred as ActivationPredicate<any, any, any, any>;
-    return { toolName: name, resolve: (input) => toActivationResult(predicate(input), rule), rule, reason };
+    return { toolName: name, resolve: (input) => toActivationResult(predicate(input), rule), rule, reason, details };
   });
 };
 
@@ -508,15 +613,16 @@ class ToolSetState<
 
   activate(
     names: string | Array<string>,
-    options?: ActivationOptions,
+    options?: ActivationOptions<unknown>,
   ): ToolSetState<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT> {
-    const reason = toReason(options);
+    const { reason, details } = toEntryOptions(options);
     const newEntries = this.#knownNames(names).map(
       (name): StoredActivationEntry => ({
         toolName: name,
         resolve: () => ({ active: true }),
         rule: 'activate',
         reason,
+        details,
       }),
     );
     return new ToolSetState(
@@ -530,15 +636,16 @@ class ToolSetState<
 
   deactivate(
     names: string | Array<string>,
-    options?: ActivationOptions,
+    options?: ActivationOptions<unknown>,
   ): ToolSetState<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT> {
-    const reason = toReason(options);
+    const { reason, details } = toEntryOptions(options);
     const newEntries = this.#knownNames(names).map(
       (name): StoredActivationEntry => ({
         toolName: name,
         resolve: () => ({ active: false }),
         rule: 'deactivate',
         reason,
+        details,
       }),
     );
     return new ToolSetState(
@@ -554,8 +661,10 @@ class ToolSetState<
     nameOrPredicates:
       | string
       | Partial<Record<string, ActivationPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>>>,
-    predicateOrOptions?: ActivationPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT> | ActivationOptions,
-    options?: ActivationOptions,
+    predicateOrOptions?:
+      | ActivationPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>
+      | ActivationOptions<unknown>,
+    options?: ActivationOptions<unknown>,
   ): ToolSetState<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT> {
     const newEntries = toActivationEntries('activateWhen', nameOrPredicates, predicateOrOptions, options);
     return new ToolSetState(
@@ -571,8 +680,10 @@ class ToolSetState<
     nameOrPredicates:
       | string
       | Partial<Record<string, ActivationPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>>>,
-    predicateOrOptions?: ActivationPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT> | ActivationOptions,
-    options?: ActivationOptions,
+    predicateOrOptions?:
+      | ActivationPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>
+      | ActivationOptions<unknown>,
+    options?: ActivationOptions<unknown>,
   ): ToolSetState<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT> {
     const entries = toActivationEntries('deactivateWhen', nameOrPredicates, predicateOrOptions, options);
     const newEntries = this.#knownEntries(entries);
@@ -669,10 +780,15 @@ class ToolSetState<
       orderEntries.set(name, { toolName: name, tool: this.#tools[name]!, dynamic, index });
       /** A predicate runs once, and its result is shared by `activeTools` and `toolStatus`. */
       const result = lastEntry ? lastEntry.resolve(input ?? {}) : { active: true };
-      const active = result.active;
+      const status: ToolStatus = { active: result.active, rule, dynamic };
+      /** A field of the predicate result wins over the same field of the options. */
       const reason = result.reason ?? lastEntry?.reason;
-      setOwn(toolStatus, name, reason === undefined ? { active, rule, dynamic } : { active, rule, dynamic, reason });
-      (active ? activeTools : inactiveTools).push(name);
+      if (reason !== undefined) status.reason = reason;
+      /** Only undefined counts as missing, so that details such as null or false are kept. */
+      const details = result.details !== undefined ? result.details : lastEntry?.details;
+      if (details !== undefined) status.details = details;
+      setOwn(toolStatus, name, status);
+      (status.active ? activeTools : inactiveTools).push(name);
     });
 
     const toolApproval: Record<string, ToolApprovalStatus | SingleToolApprovalFunction<any, any, any>> = {};
@@ -722,6 +838,7 @@ class ToolSetState<
  *
  * The type tracks each tool name in exactly one of three sets: `ACTIVATED` (statically active),
  * `DEACTIVATED` (statically inactive) or `CONDITIONAL` (a predicate decides at `inferTools()` time).
+ * `DETAILS` maps each tool name to the type of the details of its last activation entry.
  */
 class ImmutableToolSet<
   TOOLS extends ToolRecord,
@@ -731,6 +848,7 @@ class ImmutableToolSet<
   ACTIVATED extends string = never,
   DEACTIVATED extends string = never,
   CONDITIONAL extends string = never,
+  DETAILS extends DetailsMap = DetailsMap,
 > {
   readonly #state: ToolSetState<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>;
 
@@ -742,10 +860,20 @@ class ImmutableToolSet<
     this.tools = state.tools;
   }
 
+  /**
+   * Wrap a new state. The type parameters that only exist in the type (the name sets and the details map)
+   * come from the return type of the calling method.
+   */
+  #next(
+    state: ToolSetState<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>,
+  ): ImmutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT, any, any, any, any> {
+    return new ImmutableToolSet(state);
+  }
+
   /** Statically activate tools by name. */
-  activate<NAMES extends keyof TOOLS & string>(
+  activate<NAMES extends keyof TOOLS & string, const OPTION_DETAILS = never>(
     names: NAMES | Array<NAMES>,
-    options?: ActivationOptions,
+    options?: ActivationOptions<OPTION_DETAILS>,
   ): ImmutableToolSet<
     TOOLS,
     MESSAGE,
@@ -753,15 +881,16 @@ class ImmutableToolSet<
     RUNTIME_CONTEXT,
     ACTIVATED | NAMES,
     Exclude<DEACTIVATED, NAMES>,
-    Exclude<CONDITIONAL, NAMES>
+    Exclude<CONDITIONAL, NAMES>,
+    SetDetails<DETAILS, { [K in NAMES]: OPTION_DETAILS }>
   > {
-    return new ImmutableToolSet(this.#state.activate(names, options));
+    return this.#next(this.#state.activate(names, options));
   }
 
   /** Statically deactivate tools by name. */
-  deactivate<NAMES extends keyof TOOLS & string>(
+  deactivate<NAMES extends keyof TOOLS & string, const OPTION_DETAILS = never>(
     names: NAMES | Array<NAMES>,
-    options?: ActivationOptions,
+    options?: ActivationOptions<OPTION_DETAILS>,
   ): ImmutableToolSet<
     TOOLS,
     MESSAGE,
@@ -769,19 +898,24 @@ class ImmutableToolSet<
     RUNTIME_CONTEXT,
     Exclude<ACTIVATED, NAMES>,
     DEACTIVATED | NAMES,
-    Exclude<CONDITIONAL, NAMES>
+    Exclude<CONDITIONAL, NAMES>,
+    SetDetails<DETAILS, { [K in NAMES]: OPTION_DETAILS }>
   > {
-    return new ImmutableToolSet(this.#state.deactivate(names, options));
+    return this.#next(this.#state.deactivate(names, options));
   }
 
   /**
    * Conditionally activate a tool — inactive by default, becomes active when predicate returns true.
    * Tracks names in CONDITIONAL since the predicate decides the state at `inferTools()` time.
    */
-  activateWhen<NAME extends keyof TOOLS & string>(
+  activateWhen<
+    NAME extends keyof TOOLS & string,
+    const RESULT extends ActivationPredicateResult,
+    const OPTION_DETAILS = never,
+  >(
     name: NAME,
-    predicate: ActivationPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>,
-    options?: ActivationOptions,
+    predicate: ActivationPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT, RESULT>,
+    options?: ActivationOptions<OPTION_DETAILS>,
   ): ImmutableToolSet<
     TOOLS,
     MESSAGE,
@@ -789,38 +923,49 @@ class ImmutableToolSet<
     RUNTIME_CONTEXT,
     Exclude<ACTIVATED, NAME>,
     Exclude<DEACTIVATED, NAME>,
-    CONDITIONAL | NAME
+    CONDITIONAL | NAME,
+    SetDetails<DETAILS, { [K in NAME]: InferResultDetails<RESULT> | OPTION_DETAILS }>
   >;
-  activateWhen<NAME extends keyof TOOLS & string>(
-    predicates: Partial<Record<NAME, ActivationPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>>>,
-    options?: ActivationOptions,
+  activateWhen<
+    const PREDICATES extends ActivationPredicateRecord<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>,
+    const OPTION_DETAILS = never,
+  >(
+    predicates: PREDICATES & UnknownKeys<PREDICATES, TOOLS>,
+    options?: ActivationOptions<OPTION_DETAILS>,
   ): ImmutableToolSet<
     TOOLS,
     MESSAGE,
     TOOLSET_CONTEXT,
     RUNTIME_CONTEXT,
-    Exclude<ACTIVATED, NAME>,
-    Exclude<DEACTIVATED, NAME>,
-    CONDITIONAL | NAME
+    Exclude<ACTIVATED, keyof PREDICATES & string>,
+    Exclude<DEACTIVATED, keyof PREDICATES & string>,
+    CONDITIONAL | (keyof PREDICATES & string),
+    SetDetails<DETAILS, InferPredicateRecordDetails<PREDICATES, OPTION_DETAILS>>
   >;
   activateWhen(
     nameOrPredicates:
       | string
       | Partial<Record<string, ActivationPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>>>,
-    predicateOrOptions?: ActivationPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT> | ActivationOptions,
-    options?: ActivationOptions,
-  ): ImmutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT, ACTIVATED, DEACTIVATED, CONDITIONAL> {
-    return new ImmutableToolSet(this.#state.activateWhen(nameOrPredicates, predicateOrOptions, options));
+    predicateOrOptions?:
+      | ActivationPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>
+      | ActivationOptions<unknown>,
+    options?: ActivationOptions<unknown>,
+  ): ImmutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT, any, any, any, any> {
+    return this.#next(this.#state.activateWhen(nameOrPredicates, predicateOrOptions, options));
   }
 
   /**
    * Conditionally deactivate a tool — active by default, becomes inactive when predicate returns true.
    * Tracks names in CONDITIONAL since the predicate decides the state at `inferTools()` time.
    */
-  deactivateWhen<NAME extends keyof TOOLS & string>(
+  deactivateWhen<
+    NAME extends keyof TOOLS & string,
+    const RESULT extends ActivationPredicateResult,
+    const OPTION_DETAILS = never,
+  >(
     name: NAME,
-    predicate: ActivationPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>,
-    options?: ActivationOptions,
+    predicate: ActivationPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT, RESULT>,
+    options?: ActivationOptions<OPTION_DETAILS>,
   ): ImmutableToolSet<
     TOOLS,
     MESSAGE,
@@ -828,42 +973,49 @@ class ImmutableToolSet<
     RUNTIME_CONTEXT,
     Exclude<ACTIVATED, NAME>,
     Exclude<DEACTIVATED, NAME>,
-    CONDITIONAL | NAME
+    CONDITIONAL | NAME,
+    SetDetails<DETAILS, { [K in NAME]: InferResultDetails<RESULT> | OPTION_DETAILS }>
   >;
-  deactivateWhen<NAME extends keyof TOOLS & string>(
-    predicates: Partial<Record<NAME, ActivationPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>>>,
-    options?: ActivationOptions,
+  deactivateWhen<
+    const PREDICATES extends ActivationPredicateRecord<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>,
+    const OPTION_DETAILS = never,
+  >(
+    predicates: PREDICATES & UnknownKeys<PREDICATES, TOOLS>,
+    options?: ActivationOptions<OPTION_DETAILS>,
   ): ImmutableToolSet<
     TOOLS,
     MESSAGE,
     TOOLSET_CONTEXT,
     RUNTIME_CONTEXT,
-    Exclude<ACTIVATED, NAME>,
-    Exclude<DEACTIVATED, NAME>,
-    CONDITIONAL | NAME
+    Exclude<ACTIVATED, keyof PREDICATES & string>,
+    Exclude<DEACTIVATED, keyof PREDICATES & string>,
+    CONDITIONAL | (keyof PREDICATES & string),
+    SetDetails<DETAILS, InferPredicateRecordDetails<PREDICATES, OPTION_DETAILS>>
   >;
   deactivateWhen(
     nameOrPredicates:
       | string
       | Partial<Record<string, ActivationPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>>>,
-    predicateOrOptions?: ActivationPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT> | ActivationOptions,
-    options?: ActivationOptions,
-  ): ImmutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT, ACTIVATED, DEACTIVATED, CONDITIONAL> {
-    return new ImmutableToolSet(this.#state.deactivateWhen(nameOrPredicates, predicateOrOptions, options));
+    predicateOrOptions?:
+      | ActivationPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>
+      | ActivationOptions<unknown>,
+    options?: ActivationOptions<unknown>,
+  ): ImmutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT, any, any, any, any> {
+    return this.#next(this.#state.deactivateWhen(nameOrPredicates, predicateOrOptions, options));
   }
 
   /** Statically auto-approve tools by name (status `'approved'`). */
   approve<NAMES extends keyof TOOLS & string>(
     names: NAMES | Array<NAMES>,
-  ): ImmutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT, ACTIVATED, DEACTIVATED, CONDITIONAL> {
-    return new ImmutableToolSet(this.#state.approve(names));
+  ): ImmutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT, ACTIVATED, DEACTIVATED, CONDITIONAL, DETAILS> {
+    return this.#next(this.#state.approve(names));
   }
 
   /** Statically deny tools by name (status `'denied'`). */
   deny<NAMES extends keyof TOOLS & string>(
     names: NAMES | Array<NAMES>,
-  ): ImmutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT, ACTIVATED, DEACTIVATED, CONDITIONAL> {
-    return new ImmutableToolSet(this.#state.deny(names));
+  ): ImmutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT, ACTIVATED, DEACTIVATED, CONDITIONAL, DETAILS> {
+    return this.#next(this.#state.deny(names));
   }
 
   /**
@@ -874,15 +1026,15 @@ class ImmutableToolSet<
   approval<NAME extends keyof TOOLS & string>(
     name: NAME,
     entry: ApprovalEntry<TOOLS[NAME], TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>,
-  ): ImmutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT, ACTIVATED, DEACTIVATED, CONDITIONAL>;
+  ): ImmutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT, ACTIVATED, DEACTIVATED, CONDITIONAL, DETAILS>;
   approval(entries: {
     [K in keyof TOOLS & string]?: ApprovalEntry<TOOLS[K], TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>;
-  }): ImmutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT, ACTIVATED, DEACTIVATED, CONDITIONAL>;
+  }): ImmutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT, ACTIVATED, DEACTIVATED, CONDITIONAL, DETAILS>;
   approval(
     nameOrEntries: string | Partial<Record<string, AnyApprovalEntry>>,
     entry?: AnyApprovalEntry,
-  ): ImmutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT, ACTIVATED, DEACTIVATED, CONDITIONAL> {
-    return new ImmutableToolSet(this.#state.approval(nameOrEntries, entry));
+  ): ImmutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT, ACTIVATED, DEACTIVATED, CONDITIONAL, DETAILS> {
+    return this.#next(this.#state.approval(nameOrEntries, entry));
   }
 
   /**
@@ -892,8 +1044,8 @@ class ImmutableToolSet<
    */
   choice(
     entry: ToolChoiceEntry<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>,
-  ): ImmutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT, ACTIVATED, DEACTIVATED, CONDITIONAL> {
-    return new ImmutableToolSet(this.#state.choice(entry));
+  ): ImmutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT, ACTIVATED, DEACTIVATED, CONDITIONAL, DETAILS> {
+    return this.#next(this.#state.choice(entry));
   }
 
   /**
@@ -903,28 +1055,29 @@ class ImmutableToolSet<
    */
   order(
     order: ToolOrderStrategy<TOOLS>,
-  ): ImmutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT, ACTIVATED, DEACTIVATED, CONDITIONAL> {
-    return new ImmutableToolSet(this.#state.order(order));
+  ): ImmutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT, ACTIVATED, DEACTIVATED, CONDITIONAL, DETAILS> {
+    return this.#next(this.#state.order(order));
   }
 
   /** Evaluate all predicates and resolvers. Returns resolved `{ tools, activeTools, toolApproval, toolChoice, toolOrder, inactiveTools, toolStatus }`. */
   inferTools(
     input?: InferToolsInput<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>,
-  ): ResolvedToolSet<TOOLS, RUNTIME_CONTEXT> {
-    return this.#state.inferTools(input);
+  ): ResolvedToolSet<TOOLS, RUNTIME_CONTEXT, DETAILS> {
+    /** The details map exists only in the type, so the result gets its type here. */
+    return this.#state.inferTools(input) as ResolvedToolSet<TOOLS, RUNTIME_CONTEXT, DETAILS>;
   }
 
   /** Clone this toolset, optionally switching between immutable and mutable. */
   clone(options: { mutable: true }): MutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>;
   clone(options?: {
     mutable?: false;
-  }): ImmutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT, ACTIVATED, DEACTIVATED, CONDITIONAL>;
+  }): ImmutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT, ACTIVATED, DEACTIVATED, CONDITIONAL, DETAILS>;
   clone(options?: {
     mutable?: boolean;
   }):
     | MutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>
-    | ImmutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT> {
-    return options?.mutable ? new MutableToolSet(this.#state) : new ImmutableToolSet(this.#state);
+    | ImmutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT, any, any, any, any> {
+    return options?.mutable ? new MutableToolSet(this.#state) : this.#next(this.#state);
   }
 }
 
@@ -951,13 +1104,13 @@ class MutableToolSet<
   }
 
   /** Statically activate tools by name. */
-  activate(names: (keyof TOOLS & string) | Array<keyof TOOLS & string>, options?: ActivationOptions): this {
+  activate(names: (keyof TOOLS & string) | Array<keyof TOOLS & string>, options?: ActivationOptions<unknown>): this {
     this.#state = this.#state.activate(names, options);
     return this;
   }
 
   /** Statically deactivate tools by name. */
-  deactivate(names: (keyof TOOLS & string) | Array<keyof TOOLS & string>, options?: ActivationOptions): this {
+  deactivate(names: (keyof TOOLS & string) | Array<keyof TOOLS & string>, options?: ActivationOptions<unknown>): this {
     this.#state = this.#state.deactivate(names, options);
     return this;
   }
@@ -968,20 +1121,22 @@ class MutableToolSet<
   activateWhen(
     name: keyof TOOLS & string,
     predicate: ActivationPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>,
-    options?: ActivationOptions,
+    options?: ActivationOptions<unknown>,
   ): this;
   activateWhen(
     predicates: Partial<
       Record<keyof TOOLS & string, ActivationPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>>
     >,
-    options?: ActivationOptions,
+    options?: ActivationOptions<unknown>,
   ): this;
   activateWhen(
     nameOrPredicates:
       | string
       | Partial<Record<string, ActivationPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>>>,
-    predicateOrOptions?: ActivationPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT> | ActivationOptions,
-    options?: ActivationOptions,
+    predicateOrOptions?:
+      | ActivationPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>
+      | ActivationOptions<unknown>,
+    options?: ActivationOptions<unknown>,
   ): this {
     this.#state = this.#state.activateWhen(nameOrPredicates, predicateOrOptions, options);
     return this;
@@ -993,20 +1148,22 @@ class MutableToolSet<
   deactivateWhen(
     name: keyof TOOLS & string,
     predicate: ActivationPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>,
-    options?: ActivationOptions,
+    options?: ActivationOptions<unknown>,
   ): this;
   deactivateWhen(
     predicates: Partial<
       Record<keyof TOOLS & string, ActivationPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>>
     >,
-    options?: ActivationOptions,
+    options?: ActivationOptions<unknown>,
   ): this;
   deactivateWhen(
     nameOrPredicates:
       | string
       | Partial<Record<string, ActivationPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>>>,
-    predicateOrOptions?: ActivationPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT> | ActivationOptions,
-    options?: ActivationOptions,
+    predicateOrOptions?:
+      | ActivationPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>
+      | ActivationOptions<unknown>,
+    options?: ActivationOptions<unknown>,
   ): this {
     this.#state = this.#state.deactivateWhen(nameOrPredicates, predicateOrOptions, options);
     return this;
@@ -1113,7 +1270,16 @@ export function createToolSet<
   RUNTIME_CONTEXT extends Record<string, unknown> = Record<string, unknown>,
 >(
   options: CreateToolSetOptions<TOOLS> & { mutable?: false },
-): ImmutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT, keyof TOOLS & string>;
+): ImmutableToolSet<
+  TOOLS,
+  MESSAGE,
+  TOOLSET_CONTEXT,
+  RUNTIME_CONTEXT,
+  keyof TOOLS & string,
+  never,
+  never,
+  NoDetails<TOOLS>
+>;
 export function createToolSet(options: CreateToolSetOptions<ToolRecord>): AnyToolSet {
   if (Array.isArray(options.order)) assertKnownTools(options.tools, options.order);
   const state = new ToolSetState(options.tools, [], [], [], options.order ?? 'stable');

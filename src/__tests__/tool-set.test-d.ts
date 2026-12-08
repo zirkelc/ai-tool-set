@@ -4,11 +4,13 @@ import { describe, expectTypeOf, test } from 'vitest';
 import { z } from 'zod';
 import {
   createToolSet,
+  type ActivationOptions,
   type ActivationResult,
   type AnyToolSet,
   type InferActiveTools,
   type InferAllTools,
   type InferConditionalTools,
+  type InferToolDetails,
   type InferInactiveTools,
   type InferToolSet,
   type InferToolSetContext,
@@ -313,6 +315,45 @@ describe('exported types', () => {
     });
   });
 
+  describe('InferToolDetails', () => {
+    test('should map each tool to never for a fresh immutable toolset', () => {
+      const toolSet = createToolSet({ tools: TOOLS });
+      expectTypeOf<InferToolDetails<typeof toolSet>>().toEqualTypeOf<{
+        plain: never;
+        calc: never;
+        cancel: never;
+        edit: never;
+        archive: never;
+      }>();
+    });
+
+    test('should map each tool to the details type of its last entry', () => {
+      type UpgradeDetails = { upgradeUrl: string };
+      const toolSet = createToolSet({ tools: TOOLS })
+        .deactivate('cancel', { details: 1 })
+        .activateWhen('edit', (): ActivationResult<UpgradeDetails> => ({ active: true }));
+      type Details = InferToolDetails<typeof toolSet>;
+      expectTypeOf<Details['cancel']>().toEqualTypeOf<1>();
+      expectTypeOf<Details['edit']>().toEqualTypeOf<UpgradeDetails>();
+      expectTypeOf<Details['plain']>().toEqualTypeOf<never>();
+    });
+
+    test('should give the inferTools() return type together with ResolvedToolSet', () => {
+      const toolSet = createToolSet({ tools: TOOLS }).deactivate('cancel', { details: 1 });
+      expectTypeOf<ReturnType<typeof toolSet.inferTools>>().toEqualTypeOf<
+        ResolvedToolSet<typeof TOOLS, Record<string, unknown>, InferToolDetails<typeof toolSet>>
+      >();
+    });
+
+    test('should map each tool to unknown for a mutable toolset and its immutable clone', () => {
+      const toolSet = createToolSet({ tools: TOOLS, mutable: true });
+      type Unknown = { plain: unknown; calc: unknown; cancel: unknown; edit: unknown; archive: unknown };
+      expectTypeOf<InferToolDetails<typeof toolSet>>().toEqualTypeOf<Unknown>();
+      const clone = toolSet.clone();
+      expectTypeOf<InferToolDetails<typeof clone>>().toEqualTypeOf<Unknown>();
+    });
+  });
+
   describe('InferToolSetContext', () => {
     test('should infer TOOLSET_CONTEXT from an immutable toolset', () => {
       type MyCtx = { isAdmin: boolean };
@@ -341,7 +382,11 @@ describe('exported types', () => {
   describe('ResolvedToolSet', () => {
     test('should match the inferTools() return type of an immutable toolset', () => {
       const toolSet = createToolSet({ tools: TOOLS });
-      expectTypeOf<ReturnType<typeof toolSet.inferTools>>().toEqualTypeOf<ResolvedToolSet<typeof TOOLS>>();
+      type NoDetails = { [K in keyof typeof TOOLS]: never };
+      expectTypeOf<ReturnType<typeof toolSet.inferTools>>().toEqualTypeOf<
+        ResolvedToolSet<typeof TOOLS, Record<string, unknown>, NoDetails>
+      >();
+      expectTypeOf<ReturnType<typeof toolSet.inferTools>>().toExtend<ResolvedToolSet<typeof TOOLS>>();
     });
 
     test('should match the inferTools() return type of a mutable toolset', () => {
@@ -352,7 +397,10 @@ describe('exported types', () => {
     test('should carry RUNTIME_CONTEXT', () => {
       type MyRuntime = { userId: string };
       const toolSet = createToolSet<typeof TOOLS, UIMessage, Record<string, unknown>, MyRuntime>({ tools: TOOLS });
-      expectTypeOf<ReturnType<typeof toolSet.inferTools>>().toEqualTypeOf<ResolvedToolSet<typeof TOOLS, MyRuntime>>();
+      expectTypeOf<ReturnType<typeof toolSet.inferTools>>().toExtend<ResolvedToolSet<typeof TOOLS, MyRuntime>>();
+      expectTypeOf<ReturnType<typeof toolSet.inferTools>['toolApproval']>().toEqualTypeOf<
+        ResolvedToolSet<typeof TOOLS, MyRuntime>['toolApproval']
+      >();
     });
   });
 
@@ -390,7 +438,7 @@ describe('exported types', () => {
     test('should return toolStatus with a key for each tool', () => {
       const toolSet = createToolSet({ tools: TOOLS });
       const result = toolSet.inferTools();
-      expectTypeOf(result.toolStatus).toEqualTypeOf<{ [K in keyof typeof TOOLS & string]: ToolStatus }>();
+      expectTypeOf(result.toolStatus).toEqualTypeOf<{ [K in keyof typeof TOOLS & string]: ToolStatus<never> }>();
       expectTypeOf(result.toolStatus.cancel.active).toEqualTypeOf<boolean>();
       expectTypeOf(result.toolStatus.cancel.dynamic).toEqualTypeOf<boolean>();
       expectTypeOf(result.inactiveTools).toEqualTypeOf<Array<keyof typeof TOOLS & string>>();
@@ -551,7 +599,32 @@ describe('immutable toolset', () => {
       toolSet.activateWhen('cancel', () => ({ active: false, reason: 'Not available on the free plan' }));
       toolSet.deactivateWhen('plain', () => ({ active: true }));
       toolSet.activateWhen({ cancel: () => (Math.random() > 0.5 ? true : { active: false, reason: 'Admins only' }) });
-      expectTypeOf<ActivationResult>().toEqualTypeOf<{ active: boolean; reason?: string }>();
+      expectTypeOf<ActivationResult<unknown>>().toEqualTypeOf<{
+        active: boolean;
+        reason?: string;
+        details?: unknown;
+      }>();
+    });
+
+    test('should accept details of any type from a predicate and from the options', () => {
+      type Details = { upgradeUrl: string; plans: Array<string> };
+      const resolve = (): ActivationResult<Details> => ({
+        active: false,
+        reason: 'Not available on the free plan',
+        details: { upgradeUrl: '/pricing', plans: ['pro'] },
+      });
+      const toolSet = createToolSet({ tools: TOOLS });
+      toolSet.activateWhen('cancel', resolve, { details: 'any value' });
+      toolSet.activateWhen({ cancel: resolve, edit: () => ({ active: true, details: 1 }) });
+      toolSet.deactivate('edit', { details: { retryAfter: 60 } });
+      expectTypeOf<ActivationResult<Details>['details']>().toEqualTypeOf<Details | undefined>();
+      expectTypeOf<ActivationOptions<Details>['details']>().toEqualTypeOf<Details | undefined>();
+    });
+
+    test('should type the details of a tool status as the given type', () => {
+      type Details = { upgradeUrl: string };
+      expectTypeOf<ToolStatus['details']>().toEqualTypeOf<unknown>();
+      expectTypeOf<ToolStatus<Details>['details']>().toEqualTypeOf<Details | undefined>();
     });
 
     test('should reject an activation result with an invalid active or reason', () => {
@@ -560,6 +633,160 @@ describe('immutable toolset', () => {
       toolSet.activateWhen('cancel', () => ({ active: 'no' }));
       // @ts-expect-error: reason must be a string
       toolSet.activateWhen('cancel', () => ({ active: false, reason: 1 }));
+    });
+  });
+
+  describe('details', () => {
+    type UpgradeDetails = { upgradeUrl: string };
+
+    test('should have no details for a tool without an entry', () => {
+      const { toolStatus } = createToolSet({ tools: TOOLS }).inferTools();
+      expectTypeOf(toolStatus.cancel.details).toEqualTypeOf<undefined>();
+    });
+
+    test('should infer the details of the options of activate and deactivate', () => {
+      const { toolStatus } = createToolSet({ tools: TOOLS })
+        .deactivate(['cancel', 'edit'], { details: { retryAfter: 60 } })
+        .activate('edit', { reason: 'Enabled for this user' })
+        .activate('plain', { details: 1 })
+        .inferTools();
+      expectTypeOf(toolStatus.cancel.details).toEqualTypeOf<{ readonly retryAfter: 60 } | undefined>();
+      expectTypeOf(toolStatus.edit.details).toEqualTypeOf<undefined>();
+      expectTypeOf(toolStatus.plain.details).toEqualTypeOf<1 | undefined>();
+      expectTypeOf(toolStatus.calc.details).toEqualTypeOf<undefined>();
+    });
+
+    test('should infer the details of each object that a predicate returns', () => {
+      const { toolStatus } = createToolSet<typeof TOOLS, UIMessage, { plan: 'free' | 'pro' }>({ tools: TOOLS })
+        .activateWhen('cancel', ({ toolSetContext }) => {
+          if (!toolSetContext) return false;
+          if (toolSetContext.plan === 'free') return { active: true, details: { maxResults: 10 } };
+          return { active: true, details: { maxResults: 100 } };
+        })
+        .deactivateWhen('edit', () => ({ active: true, reason: 'No details' }))
+        .inferTools();
+      expectTypeOf(toolStatus.cancel.details).toEqualTypeOf<
+        { readonly maxResults: 10 } | { readonly maxResults: 100 } | undefined
+      >();
+      expectTypeOf(toolStatus.edit.details).toEqualTypeOf<undefined>();
+    });
+
+    test('should take the details type of an annotated predicate', () => {
+      const resolve = (): ActivationResult<UpgradeDetails> => ({ active: true });
+      const { toolStatus } = createToolSet({ tools: TOOLS }).activateWhen('cancel', resolve).inferTools();
+      expectTypeOf(toolStatus.cancel.details).toEqualTypeOf<UpgradeDetails | undefined>();
+    });
+
+    test('should combine the details of the predicate and of the options', () => {
+      const { toolStatus } = createToolSet({ tools: TOOLS })
+        .activateWhen('cancel', () => ({ active: false, details: 'predicate' }), { details: 'options' })
+        .deactivateWhen('edit', () => true, { details: 'options' })
+        .inferTools();
+      expectTypeOf(toolStatus.cancel.details).toEqualTypeOf<'predicate' | 'options' | undefined>();
+      expectTypeOf(toolStatus.edit.details).toEqualTypeOf<'options' | undefined>();
+    });
+
+    test('should infer the details of each predicate in the record form', () => {
+      const resolve = (): ActivationResult<UpgradeDetails> => ({ active: true });
+      const { toolStatus } = createToolSet({ tools: TOOLS })
+        .activateWhen({ cancel: resolve, edit: () => true }, { details: 'options' })
+        .deactivateWhen({ archive: () => ({ active: false, details: { count: 1 } }) })
+        .inferTools();
+      expectTypeOf(toolStatus.cancel.details).toEqualTypeOf<UpgradeDetails | 'options' | undefined>();
+      expectTypeOf(toolStatus.edit.details).toEqualTypeOf<'options' | undefined>();
+      expectTypeOf(toolStatus.archive.details).toEqualTypeOf<{ count: number } | undefined>();
+    });
+
+    test('should take the details type of the last entry', () => {
+      const { toolStatus } = createToolSet({ tools: TOOLS })
+        .deactivate('cancel', { details: 'first' })
+        .activateWhen('cancel', () => true)
+        .activate('edit', { details: 'first' })
+        .deactivate('edit', { details: 'last' })
+        .inferTools();
+      expectTypeOf(toolStatus.cancel.details).toEqualTypeOf<undefined>();
+      expectTypeOf(toolStatus.edit.details).toEqualTypeOf<'last' | undefined>();
+    });
+
+    test('should give the union of the details for a tool name that is not known', () => {
+      const { toolStatus } = createToolSet({ tools: TOOLS })
+        .deactivate('cancel', { details: { retryAfter: 60 } })
+        .activateWhen('edit', (): ActivationResult<UpgradeDetails> => ({ active: true }))
+        .inferTools();
+      const name = 'cancel' as keyof typeof TOOLS;
+      expectTypeOf(toolStatus[name].details).toEqualTypeOf<{ readonly retryAfter: 60 } | UpgradeDetails | undefined>();
+    });
+
+    test('should keep the details type through approval, choice, order and clone', () => {
+      const { toolStatus } = createToolSet({ tools: TOOLS })
+        .deactivate('cancel', { details: 1 })
+        .approve('cancel')
+        .deny('edit')
+        .approval('plain', 'approved')
+        .choice('auto')
+        .order('insertion')
+        .clone()
+        .inferTools();
+      expectTypeOf(toolStatus.cancel.details).toEqualTypeOf<1 | undefined>();
+    });
+
+    test('should type the details as unknown in a mutable toolset and its immutable clone', () => {
+      const mutable = createToolSet({ tools: TOOLS, mutable: true }).deactivate('cancel', { details: 1 });
+      expectTypeOf(mutable.inferTools().toolStatus.cancel.details).toEqualTypeOf<unknown>();
+      expectTypeOf(mutable.clone().inferTools().toolStatus.cancel.details).toEqualTypeOf<unknown>();
+      const immutable = createToolSet({ tools: TOOLS }).deactivate('cancel', { details: 1 });
+      expectTypeOf(immutable.clone({ mutable: true }).inferTools().toolStatus.cancel.details).toEqualTypeOf<unknown>();
+    });
+
+    describe('compatibility', () => {
+      const pred = (): ActivationResult => ({ active: true });
+      const opts: ActivationOptions = { reason: 'Read-only mode' };
+
+      test('should keep the type of a fresh toolset for activation code without details', () => {
+        let toolSet = createToolSet({ tools: TOOLS });
+        toolSet = toolSet.deactivate('cancel', { reason: 'Read-only mode' });
+        toolSet = toolSet.deactivate('cancel', opts);
+        toolSet = toolSet.activateWhen('cancel', () => ({ active: false, reason: 'Admins only' }));
+        toolSet = toolSet.activateWhen('cancel', pred);
+        toolSet = toolSet.activateWhen({ cancel: pred, edit: () => true });
+        toolSet = toolSet.deactivateWhen({ cancel: pred }, opts);
+        expectTypeOf(toolSet.inferTools().toolStatus.cancel.details).toEqualTypeOf<undefined>();
+      });
+
+      test('should type ActivationResult and ActivationOptions without details by default', () => {
+        expectTypeOf<ActivationResult['details']>().toEqualTypeOf<undefined>();
+        expectTypeOf<ActivationOptions['details']>().toEqualTypeOf<undefined>();
+        // @ts-expect-error: details needs a type argument
+        const _result: ActivationResult = { active: true, details: 1 };
+      });
+
+      test('should accept a toolset with or without details in a helper for the original toolset', () => {
+        const base = createToolSet({ tools: TOOLS });
+        const fn = (_toolSet: ToolSet<typeof base>) => {};
+        fn(base.activateWhen('cancel', pred));
+        fn(base.deactivate('cancel', opts));
+        fn(base.deactivate('cancel', { details: 1 }));
+        fn(base.activateWhen('cancel', () => ({ active: true, details: { maxResults: 100 } })));
+      });
+
+      test('should accept new details in a variable typed with ToolSet', () => {
+        const base = createToolSet({ tools: TOOLS });
+        let toolSet: ToolSet<typeof base> = base;
+        toolSet = toolSet.deactivate('cancel', { details: 1 });
+        expectTypeOf(toolSet.inferTools().toolStatus.cancel.details).toEqualTypeOf<unknown>();
+      });
+    });
+
+    test('should accept a toolset with details where a toolset type is expected', () => {
+      const base = createToolSet({ tools: TOOLS }).deactivate('cancel', { details: 1 });
+      const withDetails = base.activate('edit', { details: 'other' });
+      const fn = (_toolSet: ToolSet<typeof base>) => {};
+      fn(base);
+      fn(base.clone({ mutable: true }));
+      const any = (_toolSet: AnyToolSet) => {};
+      any(withDetails);
+      const resolved: ResolvedToolSet<typeof TOOLS> = withDetails.inferTools();
+      expectTypeOf(resolved.toolStatus.cancel.details).toEqualTypeOf<unknown>();
     });
   });
 

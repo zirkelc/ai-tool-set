@@ -28,7 +28,7 @@ The AI SDK gives you `activeTools`, `toolApproval` and `toolChoice` to control w
 
 - **Static activation:** Turn tools on or off with `.activate()` and `.deactivate()`.
 - **Conditional activation:** Turn tools on or off from the messages, the steps or your own context with `.activateWhen()` and `.deactivateWhen()`.
-- **Activation reasons:** Give each activation a reason, and tell the model why a tool is not available.
+- **Activation reasons and details:** Give each activation a reason and details, and tell the model why a tool is not available.
 - **Tool approval:** Approve, deny or ask the user for each tool with `.approve()`, `.deny()` and `.approval()`.
 - **Tool choice:** Force a specific tool, any tool or no tool with `.choice()`.
 - **Stable tool order:** Keep the static tools in a fixed prefix, so that the provider prompt cache stays valid when a conditional tool changes.
@@ -239,7 +239,9 @@ const toolSet = createToolSet({ tools })
   .activateWhen('cancel_order', ({ messages }) => hasUnfulfilledOrders(messages));
 ```
 
-### Activation Reasons
+The reason and the details of an activation also come from the last entry. Because only the last entry counts, two `.activateWhen()` or `.deactivateWhen()` calls for the same tool do not combine. To check several conditions, use one predicate and return `{ active, reason }`, so that the reason tells which condition failed. See [Activation Reasons and Details](#activation-reasons-and-details).
+
+### Activation Reasons and Details
 
 The model does not see inactive tools. It does not know that a tool exists, or why it cannot use it. Give an activation a `reason`, and `.inferTools()` returns it in `toolStatus`, so that you can tell the model:
 
@@ -282,6 +284,36 @@ const result = await generateText({
 
 The model does not get the `cancel_order` tool, but it can tell the user why, and that an upgrade makes it available. In a multi-step run, do the same in `prepareStep()` to update the instructions for each step.
 
+The reason is text for the model. To give your own code more data about the status, for example a link that your UI shows next to the message, return `details` as well. It can have any type, and `.inferTools()` returns it in `toolStatus` too:
+
+```typescript
+const toolSet = createToolSet({ tools })
+  // return the details from the predicate
+  .activateWhen(
+    'cancel_order',
+    ({ toolSetContext }) => {
+      if (toolSetContext?.plan === 'free')
+        return {
+          active: false,
+          reason: 'Not available on the free plan. The user can upgrade to Pro.',
+          details: { upgradeUrl: 'https://example.com/pricing' },
+        };
+
+      return true;
+    }
+  )
+  // or pass the details in the options
+  .deactivate('search', { reason: 'Search is under maintenance.', details: { retryAfter: 60 } });
+
+const { toolStatus } = toolSet.inferTools({ toolSetContext: { plan: 'free' } });
+// toolStatus.cancel_order: { active: false, rule: 'activateWhen', dynamic: true, reason: 'Not available on the free plan. The user can upgrade to Pro.', details: { upgradeUrl: 'https://example.com/pricing' } }
+
+const upgradeUrl = toolStatus.cancel_order.details?.upgradeUrl;
+// 'https://example.com/pricing' | undefined
+```
+
+An immutable tool set infers the type of the details for each tool, so you do not have to cast them. See [`InferToolDetails`](#infertooldetails).
+
 > [!NOTE]
 > `inactiveTools` and `toolStatus` are not AI SDK options. When you spread the whole result into `generateText()` or `streamText()`, the AI SDK ignores them.
 
@@ -293,10 +325,9 @@ The model does not get the `cancel_order` tool, but it can tell the user why, an
 - `rule`: the method of the entry that decided the state, or `'default'` when the tool has no entry.
 - `dynamic`: `true` when a predicate decides the state (`.activateWhen()` or `.deactivateWhen()`), so the state can change in a later call or step. Use it to tell the model that a tool is "not available now" and not "not available".
 - `reason`: the reason of that entry, if it has one.
+- `details`: the details of that entry, if it has them.
 
-The reason follows the last-call wins rule: it comes from the last entry of the tool. For `.activateWhen()` and `.deactivateWhen()`, the reason describes the condition, and `active` shows whether the predicate matched. The predicates run once, and `activeTools`, `inactiveTools` and `toolStatus` share the result.
-
-Because only the last entry counts, two `.activateWhen()` or `.deactivateWhen()` calls for the same tool do not combine. To check several conditions, use one predicate and return `{ active, reason }` in place of a boolean, so that the reason tells which condition failed. The reason of the object wins over the reason of the options. When the predicate returns a boolean, the reason of the options is used.
+A predicate can return `{ active, reason, details }` in place of a boolean. Its `reason` and `details` win over those of the options. When the predicate returns a boolean, or an object without one of them, the options give it.
 
 ### Tool Approval
 
@@ -690,7 +721,8 @@ const { tools } = toolSet;
 
 Statically activate tools by name. Accepts one tool name or an array of tool names. Returns a new instance (immutable) or `this` (mutable).
 
-- `options.reason` (optional), why the tools are active, returned in `toolStatus`. See [Activation Reasons](#activation-reasons).
+- `options.reason` (optional), why the tools are active, returned in `toolStatus`. See [Activation Reasons and Details](#activation-reasons-and-details).
+- `options.details` (optional), extra data of any type, returned in `toolStatus`. See [Activation Reasons and Details](#activation-reasons-and-details).
 
 ```ts
 toolSet.activate('cancel_order');
@@ -701,7 +733,8 @@ toolSet.activate(['cancel_order', 'list_orders'], { reason: 'Enabled for this us
 
 Statically deactivate tools by name. Accepts one tool name or an array of tool names. Returns a new instance (immutable) or `this` (mutable).
 
-- `options.reason` (optional), why the tools are inactive, returned in `toolStatus`. See [Activation Reasons](#activation-reasons).
+- `options.reason` (optional), why the tools are inactive, returned in `toolStatus`. See [Activation Reasons and Details](#activation-reasons-and-details).
+- `options.details` (optional), extra data of any type, returned in `toolStatus`. See [Activation Reasons and Details](#activation-reasons-and-details).
 
 ```ts
 toolSet.deactivate('search');
@@ -713,9 +746,10 @@ toolSet.deactivate(['search', 'list_orders'], { reason: 'Read-only mode' });
 
 #### `.activateWhen(name, predicate, options?)` / `.activateWhen(predicates, options?)`
 
-Conditionally activate tools. The predicate receives `{ messages, steps, toolSetContext }` and returns `true` to activate. All fields can be `undefined` if not provided to `inferTools`. Returning `undefined` is treated as `false`. The predicate can also return an [`ActivationResult`](#activationresult) `{ active, reason? }`, which states the tool status and the reason directly.
+Conditionally activate tools. The predicate receives `{ messages, steps, toolSetContext }` and returns `true` to activate. All fields can be `undefined` if not provided to `inferTools`. Returning `undefined` is treated as `false`. The predicate can also return an [`ActivationResult`](#activationresult) `{ active, reason?, details? }`, which states the tool status, the reason and the details directly.
 
-- `options.reason` (optional), the condition of the tools, returned in `toolStatus`. In the record form, the reason applies to all tools in the record. See [Activation Reasons](#activation-reasons).
+- `options.reason` (optional), the condition of the tools, returned in `toolStatus`. In the record form, the reason applies to all tools in the record. See [Activation Reasons and Details](#activation-reasons-and-details).
+- `options.details` (optional), extra data of any type, returned in `toolStatus`. In the record form, the details apply to all tools in the record. See [Activation Reasons and Details](#activation-reasons-and-details).
 
 ```ts
 toolSet.activateWhen('cancel_order', ({ messages }) => messages?.some((m) => hasOrders(m)));
@@ -731,9 +765,10 @@ toolSet.activateWhen(
 
 #### `.deactivateWhen(name, predicate, options?)` / `.deactivateWhen(predicates, options?)`
 
-Conditionally deactivate tools. The predicate receives `{ messages, steps, toolSetContext }` and returns `true` to deactivate. All fields can be `undefined` if not provided to `inferTools`. Returning `undefined` is treated as `false` (tool stays active). The predicate can also return an [`ActivationResult`](#activationresult) `{ active, reason? }`. It is not inverted: `{ active: false }` deactivates the tool.
+Conditionally deactivate tools. The predicate receives `{ messages, steps, toolSetContext }` and returns `true` to deactivate. All fields can be `undefined` if not provided to `inferTools`. Returning `undefined` is treated as `false` (tool stays active). The predicate can also return an [`ActivationResult`](#activationresult) `{ active, reason?, details? }`. It is not inverted: `{ active: false }` deactivates the tool.
 
-- `options.reason` (optional), the condition of the tools, returned in `toolStatus`. See [Activation Reasons](#activation-reasons).
+- `options.reason` (optional), the condition of the tools, returned in `toolStatus`. See [Activation Reasons and Details](#activation-reasons-and-details).
+- `options.details` (optional), extra data of any type, returned in `toolStatus`. See [Activation Reasons and Details](#activation-reasons-and-details).
 
 ```ts
 toolSet.deactivateWhen('search', ({ messages }) => messages && messages.length > 10, {
@@ -822,7 +857,7 @@ Evaluate all predicates, approval resolvers, the tool-choice entry, and the orde
   - `steps` (optional), the completed steps of the current run (the [`StepResult`](https://ai-sdk.dev/docs/reference/ai-sdk-core/generate-text) array from `prepareStep`)
   - `toolSetContext` (optional), arbitrary values passed to predicates, approval resolvers, and the tool-choice resolver
 
-The result includes `toolChoice` when set via `.choice()` (otherwise `undefined`), and `toolOrder` when `.order()` is anything other than `'insertion'` (otherwise `undefined`). The result also has `inactiveTools` and `toolStatus`, the inactive tool names and the activation status of each tool. They are not AI SDK options, and the AI SDK ignores them in a spread. See [Activation Reasons](#activation-reasons).
+The result includes `toolChoice` when set via `.choice()` (otherwise `undefined`), and `toolOrder` when `.order()` is anything other than `'insertion'` (otherwise `undefined`). The result also has `inactiveTools` and `toolStatus`, the inactive tool names and the activation status of each tool. They are not AI SDK options, and the AI SDK ignores them in a spread. Each predicate runs once, and `activeTools`, `inactiveTools` and `toolStatus` share its result. See [Activation Reasons and Details](#activation-reasons-and-details).
 
 ```ts
 // Spread the whole result into generateText / streamText
@@ -870,7 +905,7 @@ type MyInput = InferToolsInput<typeof tools, MyUIMessage, { isAdmin: boolean }>;
 
 ### `ToolSet`
 
-Parameter type that accepts both immutable and mutable variants of an existing tool set. Use it for helpers that should work regardless of which flavor the caller is holding:
+Parameter type that accepts both immutable and mutable variants of an existing tool set. Use it for helpers that should work regardless of which flavor the caller is holding. The `details` of each tool are `unknown` in it, so it also accepts the tool set after a call that adds details:
 
 ```ts
 import { createToolSet, type ToolSet } from 'ai-tool-set';
@@ -979,6 +1014,40 @@ type All = InferAllTools<typeof toolSet>;
 // 'search' | 'list_orders' | 'cancel_order'
 ```
 
+### `InferToolDetails`
+
+Extract the type of the `details` of each tool from a `ToolSet` instance, the type of `toolStatus[name].details` when the status has details. See [Activation Reasons and Details](#activation-reasons-and-details).
+
+```ts
+import type { InferToolDetails, ResolvedToolSet } from 'ai-tool-set';
+
+const toolSet = createToolSet({ tools })
+  .activateWhen('cancel_order', ({ toolSetContext }) =>
+    toolSetContext?.plan === 'free' ? { active: false, details: { upgradeUrl: 'https://example.com/pricing' } } : true,
+  )
+  .deactivate('search', { details: { retryAfter: 60 } });
+
+type Details = InferToolDetails<typeof toolSet>;
+// {
+//   search: { readonly retryAfter: 60 };
+//   list_orders: never;
+//   cancel_order: { readonly upgradeUrl: 'https://example.com/pricing' };
+// }
+
+type Resolved = ResolvedToolSet<typeof tools, Record<string, unknown>, Details>;
+// the same type as the return type of toolSet.inferTools()
+```
+
+The type of each tool comes from its last entry:
+
+- From the options, the type of the value, with its literal types (as with `as const`).
+- From a predicate, the union of the `details` of all objects that it can return, together with the details of the options. Give the return type, for example `(): ActivationResult<MyDetails> => ...`, to check the value against your own type. In the record form, literal types in a predicate become wide (`10` becomes `number`), unless you give the return type.
+- `never` when the last entry has no details. In `toolStatus`, its `details` then has the type `undefined`.
+
+For a tool name that is only known at runtime, `toolStatus[name].details` is the union of the details of all tools. A mutable toolset cannot track the details, because its methods return `this`. There, and in an immutable clone of a mutable toolset, each tool has `unknown`.
+
+Because the details are part of the type, a call that adds details gives a new type. A variable whose type comes from `createToolSet()` does not accept the result. Give the variable the type [`ToolSet<typeof toolSet>`](#toolset), which has `unknown` details for each tool, or chain the calls.
+
 ### `InferToolSetContext`
 
 Extract the `TOOLSET_CONTEXT` type (the `toolSetContext` that `inferTools()` accepts) from an immutable or mutable `ToolSet` instance:
@@ -994,7 +1063,7 @@ type Context = InferToolSetContext<typeof toolSet>;
 
 ### `ResolvedToolSet`
 
-The return type of `inferTools()`. Generic over `TOOLS` and `RUNTIME_CONTEXT`:
+The return type of `inferTools()`. Generic over `TOOLS`, `RUNTIME_CONTEXT` and `DETAILS`, a map from a tool name to the type of its `details` (`unknown` for each tool by default). The result of an immutable tool set has its own details map, and it is assignable to `ResolvedToolSet<typeof tools>`:
 
 ```ts
 import type { ResolvedToolSet } from 'ai-tool-set';
@@ -1013,29 +1082,35 @@ type Resolved = ResolvedToolSet<typeof tools>;
 
 ### `ToolStatus`
 
-The status of one tool in `toolStatus`. See [Activation Reasons](#activation-reasons):
+The status of one tool in `toolStatus`. See [Activation Reasons and Details](#activation-reasons-and-details). `DETAILS` defaults to `unknown`:
 
 ```ts
 import type { ToolStatus } from 'ai-tool-set';
 
+// ToolStatus<DETAILS = unknown>
 // {
 //   active: boolean;
 //   rule: 'default' | 'activate' | 'deactivate' | 'activateWhen' | 'deactivateWhen';
 //   dynamic: boolean;
 //   reason?: string;
+//   details?: DETAILS;
 // }
 ```
 
+A status has no `reason` or `details` key when the deciding entry has none. Only `undefined` counts as no details, so `null` and `false` are kept.
+
 ### `ActivationResult`
 
-What an activation predicate can return in place of a boolean. It states the tool status directly, in `.activateWhen()` and in `.deactivateWhen()`. Its `reason` wins over the reason of the activation options. See [Activation Reasons](#activation-reasons):
+What an activation predicate can return in place of a boolean. It states the tool status directly, in `.activateWhen()` and in `.deactivateWhen()`. Its `reason` and its `details` win over those of the activation options. `DETAILS` defaults to `never`, so `ActivationResult` is a result without details. Use `ActivationResult<MyDetails>`, or `ActivationResult<unknown>` for details of any type. `ActivationOptions<DETAILS>` has the same default. See [Activation Reasons and Details](#activation-reasons-and-details):
 
 ```ts
 import type { ActivationResult } from 'ai-tool-set';
 
+// ActivationResult<DETAILS = never>
 // {
 //   active: boolean;
 //   reason?: string;
+//   details?: DETAILS;
 // }
 ```
 
