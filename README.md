@@ -284,33 +284,36 @@ const result = await generateText({
 
 The model does not get the `cancel_order` tool, but it can tell the user why, and that an upgrade makes it available. In a multi-step run, do the same in `prepareStep()` to update the instructions for each step.
 
-The reason is text for the model. To give your own code more data about the status, for example a link that your UI shows next to the message, return `details` as well. It can have any type, and `.inferTools()` returns it in `toolStatus` too:
+The reason is text for the model. To give your own code more data about the status, for example the remaining quota that your UI shows, return `details` as well. It can have any type, and `.inferTools()` returns it in `toolStatus` too. You can also pass `details` in the options, as with the reason:
 
 ```typescript
 const toolSet = createToolSet({ tools })
   // return the details from the predicate
   .activateWhen(
-    'cancel_order',
+    'search',
     ({ toolSetContext }) => {
-      if (toolSetContext?.plan === 'free')
+      const limit = 20;
+      const remaining = limit - Number(toolSetContext?.searchesUsed ?? 0);
+
+      if (remaining <= 0)
         return {
           active: false,
-          reason: 'Not available on the free plan. The user can upgrade to Pro.',
-          details: { upgradeUrl: 'https://example.com/pricing' },
+          reason: 'The daily search limit is reached. Tell the user to try again tomorrow.',
+          details: { remaining: 0, limit },
         };
 
-      return true;
+      return { active: true, details: { remaining, limit } };
     }
-  )
-  // or pass the details in the options
-  .deactivate('search', { reason: 'Search is under maintenance.', details: { retryAfter: 60 } });
+  );
 
-const { toolStatus } = toolSet.inferTools({ toolSetContext: { plan: 'free' } });
-// toolStatus.cancel_order: { active: false, rule: 'activateWhen', dynamic: true, reason: 'Not available on the free plan. The user can upgrade to Pro.', details: { upgradeUrl: 'https://example.com/pricing' } }
+const { toolStatus } = toolSet.inferTools({ toolSetContext: { searchesUsed: 20 } });
+// toolStatus.search: { active: false, rule: 'activateWhen', dynamic: true, reason: 'The daily search limit is reached. Tell the user to try again tomorrow.', details: { remaining: 0, limit: 20 } }
 
-const upgradeUrl = toolStatus.cancel_order.details?.upgradeUrl;
-// 'https://example.com/pricing' | undefined
+const remaining = toolStatus.search.details?.remaining;
+// number | undefined
 ```
+
+Predicates are synchronous. Load async data, such as the usage of the user, before you call `.inferTools()`, and pass it in `toolSetContext`.
 
 An immutable tool set infers the type of the details for each tool, so you do not have to cast them. See [`InferToolDetails`](#infertooldetails).
 
