@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.8.1](https://github.com/zirkelc/ai-tool-set/compare/v2.8.0...v2.8.1) (2026-12-08)
+
+
+### Documentation
+
+* show the remaining search quota in the activation details example ([b5db959](https://github.com/zirkelc/ai-tool-set/commit/b5db95917ef3d2d8f7f6f4e5c512da667da300de))
+
 ## [2.8.0](https://github.com/zirkelc/ai-tool-set/compare/v2.7.0...v2.8.0) (2026-12-08)
 
 
