@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.9.1](https://github.com/zirkelc/ai-tool-set/compare/v2.9.0...v2.9.1) (2026-12-14)
+
+
+### Bug Fixes
+
+* accept predicate records with a string index signature in the record form ([#30](https://github.com/zirkelc/ai-tool-set/issues/30)) ([2c35cf3](https://github.com/zirkelc/ai-tool-set/commit/2c35cf3ece76df76e9a07d03a0e1a701fc6e472a))
+
 ## [2.9.0](https://github.com/zirkelc/ai-tool-set/compare/v2.8.1...v2.9.0) (2026-12-14)
 
 
