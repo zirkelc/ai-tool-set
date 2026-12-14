@@ -1,4 +1,4 @@
-import { generateText, type StepResult, stepCountIs, type UIMessage } from 'ai';
+import { generateText, type StepResult, stepCountIs, ToolChoiceViolationError, toolSearch, type UIMessage } from 'ai';
 import { Language, MockLanguageModel } from 'ai-test-kit/language';
 import { describe, expect, test } from 'vitest';
 import { createToolSet } from '../tool-set.js';
@@ -230,6 +230,186 @@ describe('immutable toolset', () => {
 
       // Assert
       expect(activeTools).toContain('plain');
+    });
+  });
+
+  describe('defer', () => {
+    test('should set deferLoading on the named tools in tools and in the inferTools result', () => {
+      // Arrange
+      const toolSet = createToolSet({ tools: TOOLS }).defer(['cancel', 'edit']);
+
+      // Act
+      const { tools } = toolSet.inferTools();
+
+      // Assert
+      expect(toolSet.tools.cancel.deferLoading).toBe(true);
+      expect(toolSet.tools.edit.deferLoading).toBe(true);
+      expect(toolSet.tools.plain.deferLoading).toBe(undefined);
+      expect(tools).toBe(toolSet.tools);
+    });
+
+    test('should accept a single tool name', () => {
+      // Arrange & Act
+      const toolSet = createToolSet({ tools: TOOLS }).defer('cancel');
+
+      // Assert
+      expect(toolSet.tools.cancel.deferLoading).toBe(true);
+    });
+
+    test('should copy a deferred tool and keep the original tool and the other tools', () => {
+      // Arrange & Act
+      const toolSet = createToolSet({ tools: TOOLS }).defer('cancel');
+
+      // Assert
+      const { deferLoading, ...rest } = toolSet.tools.cancel;
+      expect(deferLoading).toBe(true);
+      expect(rest).toEqual({ ...TOOLS.cancel });
+      expect(TOOLS.cancel.deferLoading).toBe(undefined);
+      expect(toolSet.tools.plain).toBe(TOOLS.plain);
+    });
+
+    test('should not change the activation of a deferred tool', () => {
+      // Arrange
+      const toolSet = createToolSet({ tools: TOOLS }).defer('cancel');
+
+      // Act
+      const { activeTools } = toolSet.inferTools();
+
+      // Assert
+      expect(activeTools).toContain('cancel');
+    });
+
+    test('should report deferred tools in toolStatus', () => {
+      // Arrange
+      const toolSet = createToolSet({ tools: TOOLS })
+        .defer('cancel')
+        .deferWhen('edit', () => true)
+        .deferWhen('archive', () => false);
+
+      // Act
+      const { toolStatus } = toolSet.inferTools();
+
+      // Assert
+      expect(toolStatus.cancel).toEqual({ active: true, rule: 'default', dynamic: false, deferred: true });
+      expect(toolStatus.edit).toEqual({ active: true, rule: 'default', dynamic: false, deferred: true });
+      expect(toolStatus.archive).toEqual({ active: true, rule: 'default', dynamic: false });
+    });
+
+    test('should throw on an unknown tool name', () => {
+      // Arrange
+      const toolSet = createToolSet({ tools: TOOLS });
+
+      // Act
+      const result = () => toolSet.defer(['unknown' as keyof typeof TOOLS]);
+
+      // Assert
+      expect(result).toThrow('Unknown tool: "unknown"');
+    });
+  });
+
+  describe('deferWhen', () => {
+    test('should defer a tool when the predicate returns true', () => {
+      // Arrange
+      const toolSet = createToolSet<typeof TOOLS, UIMessage, { plan: string }>({ tools: TOOLS }).deferWhen(
+        'cancel',
+        ({ toolSetContext }) => toolSetContext?.plan === 'free',
+      );
+
+      // Act
+      const free = toolSet.inferTools({ toolSetContext: { plan: 'free' } });
+      const pro = toolSet.inferTools({ toolSetContext: { plan: 'pro' } });
+
+      // Assert
+      expect(free.tools.cancel.deferLoading).toBe(true);
+      expect(pro.tools.cancel).toBe(TOOLS.cancel);
+    });
+
+    test('should pass messages to the predicate', () => {
+      // Arrange
+      const toolSet = createToolSet({ tools: TOOLS }).deferWhen('cancel', ({ messages }) =>
+        messages?.some((m) => m.parts.some((p) => p.type === 'text' && p.text.includes('later'))),
+      );
+
+      // Act
+      const { tools } = toolSet.inferTools({ messages: [UIMessages.user('cancel it later')] });
+
+      // Assert
+      expect(tools.cancel.deferLoading).toBe(true);
+    });
+
+    test('should load a tool with its own deferLoading when the predicate returns false', () => {
+      // Arrange
+      const lazyTool = { ...TOOLS.plain, deferLoading: true };
+      const toolSet = createToolSet({ tools: { ...TOOLS, lazy: lazyTool } }).deferWhen('lazy', () => false);
+
+      // Act
+      const { tools } = toolSet.inferTools();
+
+      // Assert
+      expect(tools.lazy.deferLoading).toBe(false);
+      expect(lazyTool.deferLoading).toBe(true);
+    });
+
+    test('should treat an undefined predicate result as false', () => {
+      // Arrange
+      const toolSet = createToolSet({ tools: TOOLS }).deferWhen('cancel', () => undefined);
+
+      // Act
+      const { tools } = toolSet.inferTools();
+
+      // Assert
+      expect(tools.cancel).toBe(TOOLS.cancel);
+    });
+
+    test('should keep tools without the predicate result', () => {
+      // Arrange
+      const toolSet = createToolSet({ tools: TOOLS }).deferWhen('cancel', () => true);
+
+      // Act
+      const { tools } = toolSet.inferTools();
+
+      // Assert
+      expect(toolSet.tools.cancel).toBe(TOOLS.cancel);
+      expect(tools.cancel.deferLoading).toBe(true);
+    });
+
+    test('should accept the record form', () => {
+      // Arrange
+      const toolSet = createToolSet({ tools: TOOLS }).deferWhen({ cancel: () => true, edit: () => false });
+
+      // Act
+      const { tools } = toolSet.inferTools();
+
+      // Assert
+      expect(tools.cancel.deferLoading).toBe(true);
+      expect(tools.edit).toBe(TOOLS.edit);
+    });
+
+    test('should throw when a predicate is not a function', () => {
+      // Arrange
+      const toolSet = createToolSet({ tools: TOOLS });
+
+      // Act
+      const result = () => toolSet.deferWhen('cancel', true as unknown as () => boolean);
+
+      // Assert
+      expect(result).toThrow('Predicate for tool "cancel" must be a function');
+    });
+
+    test('should let the last defer or deferWhen call win', () => {
+      // Arrange
+      const toolSet = createToolSet({ tools: TOOLS })
+        .defer('cancel')
+        .deferWhen('cancel', () => false)
+        .deferWhen('edit', () => false)
+        .defer('edit');
+
+      // Act
+      const { tools } = toolSet.inferTools();
+
+      // Assert
+      expect(tools.cancel).toBe(TOOLS.cancel);
+      expect(tools.edit.deferLoading).toBe(true);
     });
   });
 
@@ -1625,7 +1805,10 @@ describe('immutable toolset', () => {
 
       // Act
       const { activeTools, toolChoice } = toolSet.inferTools();
-      await generateText({ model, ...toolSet.inferTools(), prompt: 'Hello' });
+      const result = generateText({ model, ...toolSet.inferTools(), prompt: 'Hello' });
+
+      // Assert — the SDK rejects the response, because the model cannot call the forced tool
+      await expect(result).rejects.toThrow(ToolChoiceViolationError);
 
       // Assert — inferTools resolves the conflicting pair as-is (no validation, no auto-activation)
       expect(activeTools).not.toContain('cancel');
@@ -1737,6 +1920,49 @@ describe('immutable toolset', () => {
       // Assert — deferred function approved at call time, so the tool executes
       expect(result.toolResults.length).toBe(1);
       expect(result.toolResults[0]!.output).toEqual({ success: true });
+    });
+
+    test('should send a deferred tool to the model only after the search tool finds it', async () => {
+      // Arrange — the model searches for `cancel`, then calls it, then finishes with text
+      const model = MockLanguageModel.from([
+        { content: [Language.toolCall({ toolCallId: 'c-0', toolName: 'search', input: { query: 'cancel' } })] },
+        { content: [Language.toolCall({ toolCallId: 'c-1', toolName: 'cancel', input: { orderId: 'o-1' } })] },
+        { content: [Language.text('done')] },
+      ]);
+      const toolSet = createToolSet({ tools: { ...TOOLS, search: toolSearch() } }).defer(['cancel', 'edit']);
+
+      // Act
+      const result = await generateText({
+        model,
+        ...toolSet.inferTools(),
+        stopWhen: stepCountIs(5),
+        prompt: 'Cancel order o-1',
+      });
+
+      // Assert — the deferred tools are hidden until the search finds `cancel`
+      expect(getToolNames(model, 0)).toEqual(['plain', 'calc', 'archive', 'search']);
+      expect(getToolNames(model, 1)).toEqual(['plain', 'calc', 'cancel', 'archive', 'search']);
+      // Assert — the found tool executes
+      expect(result.steps[1]!.toolResults[0]!.output).toEqual({ success: true });
+    });
+
+    test('should send a tool that deferWhen defers in this call only after the search tool finds it', async () => {
+      // Arrange
+      const model = MockLanguageModel.from('Done');
+      const toolSet = createToolSet<
+        typeof TOOLS & { search: ReturnType<typeof toolSearch> },
+        UIMessage,
+        { plan: string }
+      >({ tools: { ...TOOLS, search: toolSearch() } }).deferWhen(
+        'cancel',
+        ({ toolSetContext }) => toolSetContext?.plan === 'free',
+      );
+
+      // Act
+      await generateText({ model, ...toolSet.inferTools({ toolSetContext: { plan: 'free' } }), prompt: 'Hello' });
+
+      // Assert
+      expect(getToolNames(model)).toEqual(['plain', 'calc', 'edit', 'archive', 'search']);
     });
 
     test('should stop offering a tool to the model after its call limit via prepareStep', async () => {
@@ -1937,6 +2163,39 @@ describe('mutable toolset', () => {
 
       // Assert
       expect(activeTools).toContain('plain');
+    });
+  });
+
+  describe('defer', () => {
+    test('should set deferLoading on the named tools in tools after the call', () => {
+      // Arrange
+      const toolSet = createToolSet({ tools: TOOLS, mutable: true });
+
+      // Act
+      const returned = toolSet.defer(['cancel']);
+
+      // Assert
+      expect(returned).toBe(toolSet);
+      expect(toolSet.tools.cancel.deferLoading).toBe(true);
+      expect({ ...toolSet }.tools.cancel.deferLoading).toBe(true);
+      expect(toolSet.inferTools().tools).toBe(toolSet.tools);
+    });
+  });
+
+  describe('deferWhen', () => {
+    test('should defer a tool when the predicate returns true', () => {
+      // Arrange
+      const toolSet = createToolSet({ tools: TOOLS, mutable: true });
+
+      // Act
+      const returned = toolSet.deferWhen('cancel', () => true).deferWhen({ edit: () => false });
+      const { tools } = toolSet.inferTools();
+
+      // Assert
+      expect(returned).toBe(toolSet);
+      expect(tools.cancel.deferLoading).toBe(true);
+      expect(tools.edit).toBe(TOOLS.edit);
+      expect(toolSet.tools.cancel).toBe(TOOLS.cancel);
     });
   });
 

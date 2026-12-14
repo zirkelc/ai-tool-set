@@ -38,7 +38,7 @@
     "@arethetypeswrong/cli": "^0.18.2",
     "@total-typescript/tsconfig": "^1.0.4",
     "@types/node": "^25.5.2",
-    "ai": "7.0.15",
+    "ai": "7.1.5",
     "ai-test-kit": "3.0.1",
     "husky": "^9.1.7",
     "lint-staged": "^16.4.0",
