@@ -508,11 +508,13 @@ With [tool search](https://ai-sdk.dev/docs/ai-sdk-core/tool-search), the model d
 Use `.defer()` to set `deferLoading: true` on tools. You can also defer tools that you do not define yourself, for example MCP tools:
 
 ```typescript
-import { generateText, stepCountIs, toolSearch } from 'ai';
+import { generateText, stepCountIs, toolSearch, type ToolSet } from 'ai';
 
 const mcpTools = await mcpClient.tools();
 
-const toolSet = createToolSet({ tools: { tool_search: toolSearch(), ...tools, ...mcpTools } })
+const allTools: ToolSet = { tool_search: toolSearch(), ...tools, ...mcpTools };
+
+const toolSet = createToolSet({ tools: allTools })
   // Hide the Gmail tools until the model searches for them
   .defer(['gmail_list_messages', 'gmail_get_message']);
 
@@ -523,6 +525,8 @@ const result = await generateText({
   prompt: 'Show my last emails',
 });
 ```
+
+The names of MCP tools are not known at compile time. Give the record the type `ToolSet` from `ai`, so that TypeScript accepts their names. Without this type, TypeScript removes the MCP tools from the type of the spread record, and a name such as `'gmail_list_messages'` is a type error. The tool set checks the names at runtime.
 
 `.defer()` does not change your tool objects. It sets `deferLoading: true` on a copy of each tool, in `toolSet.tools` and in the `tools` of `.inferTools()`. A deferred tool stays active, so `activeTools` contains it and the search tool can find it. The search tool cannot find a deactivated tool.
 
