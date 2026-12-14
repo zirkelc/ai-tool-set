@@ -1,5 +1,12 @@
 # Changelog
 
+## [2.9.0](https://github.com/zirkelc/ai-tool-set/compare/v2.8.1...v2.9.0) (2026-12-14)
+
+
+### Features
+
+* defer tools with defer() and deferWhen() for the AI SDK tool search ([#28](https://github.com/zirkelc/ai-tool-set/issues/28)) ([7590f9e](https://github.com/zirkelc/ai-tool-set/commit/7590f9ef7ae03124e53ac7cb3fc12c81b3227435))
+
 ## [2.8.1](https://github.com/zirkelc/ai-tool-set/compare/v2.8.0...v2.8.1) (2026-12-08)
 
 
