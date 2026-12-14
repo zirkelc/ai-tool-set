@@ -146,6 +146,25 @@ type ActivationPredicateRecord<
   RUNTIME_CONTEXT extends Record<string, unknown>,
 > = object & { [K in keyof TOOLS & string]?: ActivationPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT> };
 
+/**
+ * Defer predicate. True defers the tool, so that the model sees it only after a `toolSearch()` tool finds it.
+ * False or undefined loads the tool, also when the tool sets `deferLoading: true` itself.
+ */
+type DeferPredicate<
+  TOOLS extends ToolRecord = ToolRecord,
+  MESSAGE extends MessageType = UIMessage,
+  TOOLSET_CONTEXT extends Record<string, unknown> = Record<string, unknown>,
+  RUNTIME_CONTEXT extends Record<string, unknown> = Record<string, unknown>,
+> = (input: InferToolsInput<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>) => boolean | undefined;
+
+/** The predicates of the record form of `deferWhen`, one per tool name. */
+type DeferPredicateRecord<
+  TOOLS extends ToolRecord,
+  MESSAGE extends MessageType,
+  TOOLSET_CONTEXT extends Record<string, unknown>,
+  RUNTIME_CONTEXT extends Record<string, unknown>,
+> = object & { [K in keyof TOOLS & string]?: DeferPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT> };
+
 /** Makes a key of a predicate record that is not a tool name a type error. */
 type UnknownKeys<RECORD, TOOLS extends ToolRecord> = { [K in Exclude<keyof RECORD, keyof TOOLS>]: never };
 
@@ -221,6 +240,11 @@ export type ToolStatus<DETAILS = unknown> = {
   reason?: string;
   /** The details of the deciding entry, if it has them. */
   details?: DETAILS;
+  /**
+   * True when the tool is deferred: its `deferLoading` is true, so the model sees it only after a `toolSearch()`
+   * tool finds it. Absent when the tool is loaded.
+   */
+  deferred?: boolean;
 };
 
 type StoredActivationEntry = {
@@ -230,6 +254,14 @@ type StoredActivationEntry = {
   reason?: string;
   details?: unknown;
 };
+
+/**
+ * A defer entry. A `defer()` entry is static, so it applies to the `tools` of the toolset. A `deferWhen()` entry
+ * applies only to the `tools` that `inferTools()` returns.
+ */
+type StoredDeferEntry =
+  | { toolName: string; rule: 'defer' }
+  | { toolName: string; rule: 'deferWhen'; resolve: (input: InferToolsInput<any, any, any, any>) => boolean };
 
 /** True when a predicate decides the state at `inferTools()` time. */
 const isDynamicRule = (rule: ActivationRule): boolean => rule === 'activateWhen' || rule === 'deactivateWhen';
@@ -545,6 +577,34 @@ const toActivationEntries = (
   });
 };
 
+/**
+ * Normalize the arguments of `deferWhen`. The single-name form takes `(name, predicate)` and the record form
+ * takes `(predicates)`.
+ */
+const toDeferEntries = (
+  nameOrPredicates: string | Partial<Record<string, DeferPredicate<any, any, any, any>>>,
+  predicate?: DeferPredicate<any, any, any, any>,
+): Array<StoredDeferEntry> => {
+  const entries: Array<[string, unknown]> =
+    typeof nameOrPredicates === 'string'
+      ? [[nameOrPredicates, predicate]]
+      : Object.entries(nameOrPredicates).filter(([, pred]) => pred != null);
+  return entries.map(([name, pred]) => {
+    if (typeof pred !== 'function') {
+      throw new Error(`Predicate for tool "${name}" must be a function`);
+    }
+    const resolve = (input: InferToolsInput<any, any, any, any>) => Boolean((pred as DeferPredicate)(input));
+    return { toolName: name, rule: 'deferWhen', resolve };
+  });
+};
+
+/**
+ * Return a copy of the tool with the given `deferLoading` value, or the tool itself when its value is already the
+ * same. The copy keeps the original tool unchanged, because the same tool object can be in other tool records.
+ */
+const withDeferLoading = (tool: Tool, deferred: boolean): Tool =>
+  Boolean(tool.deferLoading) === deferred ? tool : { ...tool, deferLoading: deferred };
+
 const toApprovalEntries = (
   nameOrEntries: string | Partial<Record<string, AnyApprovalEntry>>,
   entry?: AnyApprovalEntry,
@@ -555,6 +615,16 @@ const toApprovalEntries = (
   return Object.entries(nameOrEntries)
     .filter(([, value]) => value !== undefined)
     .map(([name, value]) => ({ toolName: name, value }));
+};
+
+/** The fields of a {@link ToolSetState}. Each method returns a new state with some fields changed. */
+type ToolSetStateFields<TOOLS extends ToolRecord> = {
+  tools: TOOLS;
+  activationEntries: Array<StoredActivationEntry>;
+  approvalEntries: Array<StoredApprovalEntry>;
+  toolChoiceEntries: Array<AnyToolChoiceEntry>;
+  deferEntries: Array<StoredDeferEntry>;
+  order: ToolOrderStrategy<any>;
 };
 
 /**
@@ -570,42 +640,64 @@ class ToolSetState<
   TOOLSET_CONTEXT extends Record<string, unknown> = Record<string, unknown>,
   RUNTIME_CONTEXT extends Record<string, unknown> = Record<string, unknown>,
 > {
-  readonly #tools: TOOLS;
-  readonly #activationEntries: Array<StoredActivationEntry>;
-  readonly #approvalEntries: Array<StoredApprovalEntry>;
-  readonly #toolChoiceEntries: Array<AnyToolChoiceEntry>;
-  readonly #order: ToolOrderStrategy<any>;
+  readonly #fields: ToolSetStateFields<TOOLS>;
+  /** The tool record with the static `defer()` entries applied, made on first access. */
+  #staticTools: TOOLS | undefined;
 
-  constructor(
-    tools: TOOLS,
-    activationEntries: Array<StoredActivationEntry>,
-    approvalEntries: Array<StoredApprovalEntry> = [],
-    toolChoiceEntries: Array<AnyToolChoiceEntry> = [],
-    order: ToolOrderStrategy<any> = 'stable',
-  ) {
-    this.#tools = tools;
-    this.#activationEntries = activationEntries;
-    this.#approvalEntries = approvalEntries;
-    this.#toolChoiceEntries = toolChoiceEntries;
-    this.#order = order;
+  constructor(fields: Pick<ToolSetStateFields<TOOLS>, 'tools'> & Partial<ToolSetStateFields<TOOLS>>) {
+    this.#fields = {
+      activationEntries: [],
+      approvalEntries: [],
+      toolChoiceEntries: [],
+      deferEntries: [],
+      order: 'stable',
+      ...fields,
+    };
   }
 
-  /** All tools as a standard AI SDK tool record. */
+  /** Return a new state with the given fields changed. */
+  #with(changes: Partial<ToolSetStateFields<TOOLS>>): ToolSetState<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT> {
+    return new ToolSetState({ ...this.#fields, ...changes });
+  }
+
+  /**
+   * All tools as a standard AI SDK tool record, with the static `defer()` entries applied. The record is the
+   * original record when no static entry changes a tool.
+   */
   get tools(): TOOLS {
-    return this.#tools;
+    this.#staticTools ??= this.#applyDeferLoading((entry) => (entry?.rule === 'defer' ? true : undefined));
+    return this.#staticTools;
+  }
+
+  /**
+   * Resolve the `deferLoading` value of each tool from the last defer entry of the tool, and return the static
+   * record when no tool differs from it. A tool without a value keeps the tool of the static record.
+   */
+  #applyDeferLoading(resolve: (entry: StoredDeferEntry | undefined) => boolean | undefined): TOOLS {
+    const base = this.#staticTools ?? this.#fields.tools;
+    let changed = false;
+    const tools: Record<string, Tool> = {};
+    for (const name of Object.keys(base)) {
+      const entry = this.#fields.deferEntries.findLast((e) => e.toolName === name);
+      const deferred = resolve(entry);
+      const tool = deferred === undefined ? base[name]! : withDeferLoading(base[name]!, deferred);
+      if (tool !== base[name]) changed = true;
+      setOwn(tools, name, tool);
+    }
+    return changed ? (tools as TOOLS) : base;
   }
 
   /** Normalize to a list of names and throw on a name that is not in the tool record. */
   #knownNames(names: string | Array<string>): Array<string> {
     const list = toNames(names);
-    assertKnownTools(this.#tools, list);
+    assertKnownTools(this.#fields.tools, list);
     return list;
   }
 
   /** Throw on an entry whose tool name is not in the tool record. */
   #knownEntries<ENTRY extends { toolName: string }>(entries: Array<ENTRY>): Array<ENTRY> {
     assertKnownTools(
-      this.#tools,
+      this.#fields.tools,
       entries.map((e) => e.toolName),
     );
     return entries;
@@ -625,13 +717,7 @@ class ToolSetState<
         details,
       }),
     );
-    return new ToolSetState(
-      this.#tools,
-      [...this.#activationEntries, ...newEntries],
-      this.#approvalEntries,
-      this.#toolChoiceEntries,
-      this.#order,
-    );
+    return this.#with({ activationEntries: [...this.#fields.activationEntries, ...newEntries] });
   }
 
   deactivate(
@@ -648,13 +734,7 @@ class ToolSetState<
         details,
       }),
     );
-    return new ToolSetState(
-      this.#tools,
-      [...this.#activationEntries, ...newEntries],
-      this.#approvalEntries,
-      this.#toolChoiceEntries,
-      this.#order,
-    );
+    return this.#with({ activationEntries: [...this.#fields.activationEntries, ...newEntries] });
   }
 
   activateWhen(
@@ -667,13 +747,7 @@ class ToolSetState<
     options?: ActivationOptions<unknown>,
   ): ToolSetState<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT> {
     const newEntries = toActivationEntries('activateWhen', nameOrPredicates, predicateOrOptions, options);
-    return new ToolSetState(
-      this.#tools,
-      [...this.#activationEntries, ...this.#knownEntries(newEntries)],
-      this.#approvalEntries,
-      this.#toolChoiceEntries,
-      this.#order,
-    );
+    return this.#with({ activationEntries: [...this.#fields.activationEntries, ...this.#knownEntries(newEntries)] });
   }
 
   deactivateWhen(
@@ -685,15 +759,23 @@ class ToolSetState<
       | ActivationOptions<unknown>,
     options?: ActivationOptions<unknown>,
   ): ToolSetState<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT> {
-    const entries = toActivationEntries('deactivateWhen', nameOrPredicates, predicateOrOptions, options);
-    const newEntries = this.#knownEntries(entries);
-    return new ToolSetState(
-      this.#tools,
-      [...this.#activationEntries, ...newEntries],
-      this.#approvalEntries,
-      this.#toolChoiceEntries,
-      this.#order,
-    );
+    const newEntries = toActivationEntries('deactivateWhen', nameOrPredicates, predicateOrOptions, options);
+    return this.#with({ activationEntries: [...this.#fields.activationEntries, ...this.#knownEntries(newEntries)] });
+  }
+
+  defer(names: string | Array<string>): ToolSetState<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT> {
+    const newEntries = this.#knownNames(names).map((name): StoredDeferEntry => ({ toolName: name, rule: 'defer' }));
+    return this.#with({ deferEntries: [...this.#fields.deferEntries, ...newEntries] });
+  }
+
+  deferWhen(
+    nameOrPredicates:
+      | string
+      | Partial<Record<string, DeferPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>>>,
+    predicate?: DeferPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>,
+  ): ToolSetState<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT> {
+    const newEntries = this.#knownEntries(toDeferEntries(nameOrPredicates, predicate));
+    return this.#with({ deferEntries: [...this.#fields.deferEntries, ...newEntries] });
   }
 
   approve(names: string | Array<string>): ToolSetState<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT> {
@@ -701,13 +783,7 @@ class ToolSetState<
       toolName: name,
       value: 'approved' as ToolApprovalStatus,
     }));
-    return new ToolSetState(
-      this.#tools,
-      this.#activationEntries,
-      [...this.#approvalEntries, ...newEntries],
-      this.#toolChoiceEntries,
-      this.#order,
-    );
+    return this.#with({ approvalEntries: [...this.#fields.approvalEntries, ...newEntries] });
   }
 
   deny(names: string | Array<string>): ToolSetState<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT> {
@@ -715,58 +791,49 @@ class ToolSetState<
       toolName: name,
       value: 'denied' as ToolApprovalStatus,
     }));
-    return new ToolSetState(
-      this.#tools,
-      this.#activationEntries,
-      [...this.#approvalEntries, ...newEntries],
-      this.#toolChoiceEntries,
-      this.#order,
-    );
+    return this.#with({ approvalEntries: [...this.#fields.approvalEntries, ...newEntries] });
   }
 
   approval(
     nameOrEntries: string | Partial<Record<string, AnyApprovalEntry>>,
     entry?: AnyApprovalEntry,
   ): ToolSetState<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT> {
-    return new ToolSetState(
-      this.#tools,
-      this.#activationEntries,
-      [...this.#approvalEntries, ...this.#knownEntries(toApprovalEntries(nameOrEntries, entry))],
-      this.#toolChoiceEntries,
-      this.#order,
-    );
+    return this.#with({
+      approvalEntries: [
+        ...this.#fields.approvalEntries,
+        ...this.#knownEntries(toApprovalEntries(nameOrEntries, entry)),
+      ],
+    });
   }
 
   /** Set the toolset's `toolChoice` — a constant {@link ToolChoice} or a resolver. Last-call wins. */
   choice(entry: AnyToolChoiceEntry): ToolSetState<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT> {
     /** A resolver is checked when it runs in `inferTools()`. */
-    if (typeof entry !== 'function') assertKnownToolChoice(this.#tools, entry);
-    return new ToolSetState(
-      this.#tools,
-      this.#activationEntries,
-      this.#approvalEntries,
-      [...this.#toolChoiceEntries, entry],
-      this.#order,
-    );
+    if (typeof entry !== 'function') assertKnownToolChoice(this.#fields.tools, entry);
+    return this.#with({ toolChoiceEntries: [...this.#fields.toolChoiceEntries, entry] });
   }
 
   /** Set the ordering strategy resolved into `toolOrder`. Last-call wins. */
   order(order: ToolOrderStrategy<TOOLS>): ToolSetState<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT> {
-    if (Array.isArray(order)) assertKnownTools(this.#tools, order);
-    return new ToolSetState(
-      this.#tools,
-      this.#activationEntries,
-      this.#approvalEntries,
-      this.#toolChoiceEntries,
-      order,
-    );
+    if (Array.isArray(order)) assertKnownTools(this.#fields.tools, order);
+    return this.#with({ order });
   }
 
   /** Evaluate all predicates and resolvers with the provided input. */
   inferTools(
     input?: InferToolsInput<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>,
   ): ResolvedToolSet<TOOLS, RUNTIME_CONTEXT> {
-    const allNames = Object.keys(this.#tools) as Array<keyof TOOLS & string>;
+    const { tools: originalTools, activationEntries, approvalEntries, toolChoiceEntries, order } = this.#fields;
+    const allNames = Object.keys(originalTools) as Array<keyof TOOLS & string>;
+
+    /**
+     * Apply the defer entries for this call. A static entry is already in the static record, and a tool without
+     * an entry keeps its own `deferLoading`. Each predicate runs once.
+     */
+    const staticTools = this.tools;
+    const tools = this.#applyDeferLoading((entry) =>
+      entry?.rule === 'deferWhen' ? entry.resolve(input ?? {}) : undefined,
+    );
 
     /** Per-tool metadata for ordering; the `index` doubles as insertion order. */
     const orderEntries = new Map<string, ToolOrderEntry>();
@@ -774,10 +841,10 @@ class ToolSetState<
     const activeTools: Array<keyof TOOLS & string> = [];
     const inactiveTools: Array<keyof TOOLS & string> = [];
     allNames.forEach((name, index) => {
-      const lastEntry = this.#activationEntries.findLast((e) => e.toolName === name);
+      const lastEntry = activationEntries.findLast((e) => e.toolName === name);
       const rule = lastEntry?.rule ?? 'default';
       const dynamic = isDynamicRule(rule);
-      orderEntries.set(name, { toolName: name, tool: this.#tools[name]!, dynamic, index });
+      orderEntries.set(name, { toolName: name, tool: staticTools[name]!, dynamic, index });
       /** A predicate runs once, and its result is shared by `activeTools` and `toolStatus`. */
       const result = lastEntry ? lastEntry.resolve(input ?? {}) : { active: true };
       const status: ToolStatus = { active: result.active, rule, dynamic };
@@ -787,13 +854,14 @@ class ToolSetState<
       /** Only undefined counts as missing, so that details such as null or false are kept. */
       const details = result.details !== undefined ? result.details : lastEntry?.details;
       if (details !== undefined) status.details = details;
+      if (tools[name]!.deferLoading === true) status.deferred = true;
       setOwn(toolStatus, name, status);
       (status.active ? activeTools : inactiveTools).push(name);
     });
 
     const toolApproval: Record<string, ToolApprovalStatus | SingleToolApprovalFunction<any, any, any>> = {};
     for (const name of allNames) {
-      const lastApproval = this.#approvalEntries.findLast((e) => e.toolName === name);
+      const lastApproval = approvalEntries.findLast((e) => e.toolName === name);
       if (!lastApproval) continue;
       /** A resolver runs now with the toolset values; a constant is used as-is. */
       const resolved = typeof lastApproval.value === 'function' ? lastApproval.value(input ?? {}) : lastApproval.value;
@@ -802,23 +870,23 @@ class ToolSetState<
     }
 
     /** The last `choice()` entry wins; a resolver runs now with the toolset values. */
-    const lastToolChoice = this.#toolChoiceEntries.at(-1);
+    const lastToolChoice = toolChoiceEntries.at(-1);
     const toolChoice = (typeof lastToolChoice === 'function' ? lastToolChoice(input ?? {}) : lastToolChoice) as
       | ToolChoice<TOOLS>
       | undefined;
-    assertKnownToolChoice(this.#tools, toolChoice);
+    assertKnownToolChoice(originalTools, toolChoice);
 
     /**
      * Resolve the AI SDK `toolOrder` from the strategy: all tool names in sorted order. `'insertion'`
      * resolves to `undefined` so the default is a true no-op (the SDK keeps the record's own order).
      */
     const toolOrder =
-      this.#order === 'insertion'
+      order === 'insertion'
         ? undefined
-        : ([...allNames].sort(toOrderComparator(this.#order, orderEntries)) as Array<keyof TOOLS & string>);
+        : ([...allNames].sort(toOrderComparator(order, orderEntries)) as Array<keyof TOOLS & string>);
 
     return {
-      tools: this.#tools,
+      tools,
       activeTools,
       toolApproval: toolApproval as ResolvedToolApproval<TOOLS, RUNTIME_CONTEXT>,
       toolChoice,
@@ -852,7 +920,7 @@ class ImmutableToolSet<
 > {
   readonly #state: ToolSetState<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>;
 
-  /** All tools as a standard AI SDK tool record. */
+  /** All tools as a standard AI SDK tool record, with the static `defer()` entries applied. */
   readonly tools: TOOLS;
 
   constructor(state: ToolSetState<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>) {
@@ -1004,6 +1072,37 @@ class ImmutableToolSet<
     return this.#next(this.#state.deactivateWhen(nameOrPredicates, predicateOrOptions, options));
   }
 
+  /**
+   * Statically defer tools by name: set `deferLoading: true` on a copy of each tool, so that the model sees the
+   * tool only after a `toolSearch()` tool finds it. Applies to `tools` and to the `tools` of `inferTools()`.
+   * Does not change the activation of the tool.
+   */
+  defer<NAMES extends keyof TOOLS & string>(
+    names: NAMES | Array<NAMES>,
+  ): ImmutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT, ACTIVATED, DEACTIVATED, CONDITIONAL, DETAILS> {
+    return this.#next(this.#state.defer(names));
+  }
+
+  /**
+   * Conditionally defer a tool: deferred when the predicate returns true, loaded when it returns false or
+   * undefined. The predicate runs in `inferTools()`, so only the `tools` of `inferTools()` have the result.
+   */
+  deferWhen<NAME extends keyof TOOLS & string>(
+    name: NAME,
+    predicate: DeferPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>,
+  ): ImmutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT, ACTIVATED, DEACTIVATED, CONDITIONAL, DETAILS>;
+  deferWhen<const PREDICATES extends DeferPredicateRecord<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>>(
+    predicates: PREDICATES & UnknownKeys<PREDICATES, TOOLS>,
+  ): ImmutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT, ACTIVATED, DEACTIVATED, CONDITIONAL, DETAILS>;
+  deferWhen(
+    nameOrPredicates:
+      | string
+      | Partial<Record<string, DeferPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>>>,
+    predicate?: DeferPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>,
+  ): ImmutableToolSet<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT, ACTIVATED, DEACTIVATED, CONDITIONAL, DETAILS> {
+    return this.#next(this.#state.deferWhen(nameOrPredicates, predicate));
+  }
+
   /** Statically auto-approve tools by name (status `'approved'`). */
   approve<NAMES extends keyof TOOLS & string>(
     names: NAMES | Array<NAMES>,
@@ -1095,12 +1194,13 @@ class MutableToolSet<
 > {
   #state: ToolSetState<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>;
 
-  /** All tools as a standard AI SDK tool record. */
-  readonly tools: TOOLS;
+  /** All tools as a standard AI SDK tool record, with the static `defer()` entries applied. */
+  declare readonly tools: TOOLS;
 
   constructor(state: ToolSetState<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>) {
     this.#state = state;
-    this.tools = state.tools;
+    /** An own enumerable getter, so that a spread of the toolset has the tools of the current state. */
+    Object.defineProperty(this, 'tools', { get: () => this.#state.tools, enumerable: true });
   }
 
   /** Statically activate tools by name. */
@@ -1166,6 +1266,36 @@ class MutableToolSet<
     options?: ActivationOptions<unknown>,
   ): this {
     this.#state = this.#state.deactivateWhen(nameOrPredicates, predicateOrOptions, options);
+    return this;
+  }
+
+  /**
+   * Statically defer tools by name: set `deferLoading: true` on a copy of each tool, so that the model sees the
+   * tool only after a `toolSearch()` tool finds it. Applies to `tools` and to the `tools` of `inferTools()`.
+   */
+  defer(names: (keyof TOOLS & string) | Array<keyof TOOLS & string>): this {
+    this.#state = this.#state.defer(names);
+    return this;
+  }
+
+  /**
+   * Conditionally defer a tool: deferred when the predicate returns true, loaded when it returns false or
+   * undefined. The predicate runs in `inferTools()`, so only the `tools` of `inferTools()` have the result.
+   */
+  deferWhen(
+    name: keyof TOOLS & string,
+    predicate: DeferPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>,
+  ): this;
+  deferWhen(
+    predicates: Partial<Record<keyof TOOLS & string, DeferPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>>>,
+  ): this;
+  deferWhen(
+    nameOrPredicates:
+      | string
+      | Partial<Record<string, DeferPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>>>,
+    predicate?: DeferPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT>,
+  ): this {
+    this.#state = this.#state.deferWhen(nameOrPredicates, predicate);
     return this;
   }
 
@@ -1282,6 +1412,6 @@ export function createToolSet<
 >;
 export function createToolSet(options: CreateToolSetOptions<ToolRecord>): AnyToolSet {
   if (Array.isArray(options.order)) assertKnownTools(options.tools, options.order);
-  const state = new ToolSetState(options.tools, [], [], [], options.order ?? 'stable');
+  const state = new ToolSetState({ tools: options.tools, order: options.order ?? 'stable' });
   return options.mutable ? new MutableToolSet(state) : new ImmutableToolSet(state);
 }

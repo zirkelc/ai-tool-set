@@ -32,6 +32,7 @@ The AI SDK gives you `activeTools`, `toolApproval` and `toolChoice` to control w
 - **Tool approval:** Approve, deny or ask the user for each tool with `.approve()`, `.deny()` and `.approval()`.
 - **Tool choice:** Force a specific tool, any tool or no tool with `.choice()`.
 - **Stable tool order:** Keep the static tools in a fixed prefix, so that the provider prompt cache stays valid when a conditional tool changes.
+- **Deferred loading:** Hide tools from the model with `.defer()` and `.deferWhen()` until the AI SDK [`toolSearch()`](https://ai-sdk.dev/docs/ai-sdk-core/tool-search) tool finds them.
 - **Per step:** Resolve all values again for each step in `prepareStep`.
 - **Type-safe:** Tool names are checked at compile time and at runtime, and the `Infer*` types show which tools are active, inactive or conditional.
 
@@ -182,7 +183,7 @@ In a multi-step run, you can call `.inferTools()` inside [`prepareStep()`](https
 ```typescript
 import { generateText, stepCountIs } from 'ai';
 
-const { tools } = toolSet;
+const { tools } = toolSet.inferTools();
 
 const result = await generateText({
   model,
@@ -192,6 +193,27 @@ const result = await generateText({
   prepareStep: ({ steps }) => {
     // Resolve activeTools from the steps completed so far
     const { activeTools } = toolSet.inferTools({ steps });
+    return { activeTools };
+  },
+});
+```
+
+### Passing Tools
+
+Pass the `tools` of the tool set to `generateText()`, `streamText()` and the other AI SDK functions, not your own tool record. The tool set can change the tools, for example with [deferred loading](#deferred-loading), and your own record does not have these changes.
+
+Take the `tools` from `.inferTools()` for each call. A conditional rule such as `.deferWhen()` can change the tools in each call, and only the result of `.inferTools()` has these changes. `toolSet.tools` has only the static rules.
+
+```typescript
+const { tools, activeTools } = toolSet.inferTools({ messages, toolSetContext });
+
+const result = await generateText({
+  model,
+  tools,
+  activeTools,
+  messages,
+  prepareStep: ({ steps }) => {
+    const { activeTools } = toolSet.inferTools({ messages, toolSetContext, steps });
     return { activeTools };
   },
 });
@@ -412,7 +434,7 @@ import { generateText, stepCountIs } from 'ai';
 const toolSet = createToolSet({ tools })
 .choice(({ steps }) => steps?.length === 0 ? { type: 'tool', toolName: 'search' } : 'auto');
 
-const { tools } = toolSet;
+const { tools } = toolSet.inferTools();
 
 const result = await generateText({
   model,
@@ -444,7 +466,7 @@ const toolSet = createToolSet({ tools, order: 'stable' })
 
 await generateText({
   model,
-  tools,
+  tools: toolSet.inferTools().tools,
   stopWhen: stepCountIs(10),
   prepareStep: ({ steps }) => {
     // activeTools + toolOrder recomputed per step; the static prefix never shifts
@@ -475,6 +497,63 @@ const toolSet = createToolSet({ tools, order: 'insertion' }); // opt out — kee
 toolSet.order(['search', 'get_weather']); // pin a few, the rest follow insertion order
 toolSet.order((a, b) => a.toolName.localeCompare(b.toolName)); // comparator over { toolName, tool, dynamic, index }
 ```
+
+### Deferred Loading
+
+> [!NOTE]
+> Deferred loading requires AI SDK v7.1 or later. In earlier versions, `deferLoading` has no effect.
+
+With [tool search](https://ai-sdk.dev/docs/ai-sdk-core/tool-search), the model does not get all tool definitions at the start. The AI SDK hides a tool with `deferLoading: true` until the `toolSearch()` tool finds it. Then the model can call the tool on the next step.
+
+Use `.defer()` to set `deferLoading: true` on tools. You can also defer tools that you do not define yourself, for example MCP tools:
+
+```typescript
+import { generateText, stepCountIs, toolSearch } from 'ai';
+
+const mcpTools = await mcpClient.tools();
+
+const toolSet = createToolSet({ tools: { tool_search: toolSearch(), ...tools, ...mcpTools } })
+  // Hide the Gmail tools until the model searches for them
+  .defer(['gmail_list_messages', 'gmail_get_message']);
+
+const result = await generateText({
+  model,
+  ...toolSet.inferTools(),
+  stopWhen: stepCountIs(5),
+  prompt: 'Show my last emails',
+});
+```
+
+`.defer()` does not change your tool objects. It sets `deferLoading: true` on a copy of each tool, in `toolSet.tools` and in the `tools` of `.inferTools()`. A deferred tool stays active, so `activeTools` contains it and the search tool can find it. The search tool cannot find a deactivated tool.
+
+Use `.deferWhen()` to defer a tool only in some calls. The predicate receives `{ messages, steps, toolSetContext }` and returns `true` to defer the tool. `false` or `undefined` loads the tool, also when the tool sets `deferLoading: true` itself.
+
+For example, load the tools of the page that the user is on, and defer the tools of the other pages. The model gets the tools that the user most probably needs at the start, and it can find the other tools with the search tool:
+
+```typescript
+const toolSet = createToolSet({ tools: { tool_search: toolSearch(), ...orderTools, ...billingTools } })
+  // Load the tools of the current page, and defer the tools of the other pages
+  .deferWhen({
+    list_orders: ({ toolSetContext }) => toolSetContext?.page !== 'orders',
+    cancel_order: ({ toolSetContext }) => toolSetContext?.page !== 'orders',
+    list_invoices: ({ toolSetContext }) => toolSetContext?.page !== 'billing',
+    refund_payment: ({ toolSetContext }) => toolSetContext?.page !== 'billing',
+  });
+
+// The user is on the orders page: the order tools are loaded, and the billing tools are deferred
+const { tools, activeTools } = toolSet.inferTools({ toolSetContext: { page: 'orders' } });
+
+const result = await generateText({ model, tools, activeTools, stopWhen: stepCountIs(5), messages });
+```
+
+A deferred tool is still available, because the search tool can find it. To make a tool unavailable, for example on the free plan, use [conditional activation](#conditional-activation).
+
+The predicate runs in `.inferTools()`, so only the `tools` of `.inferTools()` have its result. Call `.inferTools()` before `generateText()` and pass its `tools`. See [Passing Tools](#passing-tools). In `prepareStep`, the result has no effect, because `prepareStep` cannot return `tools`.
+
+[Last-call wins](#last-call-wins) applies to `.defer()` and `.deferWhen()` for each tool. It is separate from activation, so `.activate()` does not load a deferred tool. `toolStatus` has `deferred: true` for each deferred tool.
+
+> [!NOTE]
+> The AI SDK keeps the found tools only for one call. In the next call, the AI SDK hides the deferred tools again, and the model must search for them again.
 
 ### Immutable vs Mutable
 
@@ -714,7 +793,7 @@ const toolSet = createToolSet({ tools: { search, list_orders, cancel_order }, mu
 
 #### `.tools`
 
-All tools as a standard AI SDK tool record, regardless of activation state.
+All tools as a standard AI SDK tool record, regardless of activation state. The record has the static [`.defer()`](#defernames) rules. Only the `tools` of `.inferTools()` have the results of [`.deferWhen()`](#deferwhenname-predicate--deferwhenpredicates). See [Passing Tools](#passing-tools).
 
 ```ts
 const { tools } = toolSet;
@@ -776,6 +855,28 @@ Conditionally deactivate tools. The predicate receives `{ messages, steps, toolS
 ```ts
 toolSet.deactivateWhen('search', ({ messages }) => messages && messages.length > 10, {
   reason: 'Search is off in long conversations',
+});
+```
+
+#### `.defer(names)`
+
+Statically defer tools by name: set `deferLoading: true` on a copy of each tool, in `.tools` and in the `tools` of `.inferTools()`. Accepts one tool name or an array of tool names. Does not change the activation of the tools. Returns a new instance (immutable) or `this` (mutable). See [Deferred Loading](#deferred-loading).
+
+```ts
+toolSet.defer('refund_payment');
+toolSet.defer(['gmail_list_messages', 'gmail_get_message']);
+```
+
+#### `.deferWhen(name, predicate)` / `.deferWhen(predicates)`
+
+Conditionally defer tools. The predicate receives `{ messages, steps, toolSetContext }` and returns `true` to defer the tool. All fields can be `undefined` if not provided to `inferTools`. `false` or `undefined` loads the tool, also when the tool sets `deferLoading: true` itself. The predicate runs in `.inferTools()`, so only the `tools` of `.inferTools()` have its result. Returns a new instance (immutable) or `this` (mutable). See [Deferred Loading](#deferred-loading).
+
+```ts
+toolSet.deferWhen('refund_payment', ({ toolSetContext }) => toolSetContext?.page !== 'billing');
+
+toolSet.deferWhen({
+  list_invoices: ({ toolSetContext }) => toolSetContext?.page !== 'billing',
+  refund_payment: ({ toolSetContext }) => toolSetContext?.page !== 'billing',
 });
 ```
 
@@ -861,6 +962,8 @@ Evaluate all predicates, approval resolvers, the tool-choice entry, and the orde
   - `toolSetContext` (optional), arbitrary values passed to predicates, approval resolvers, and the tool-choice resolver
 
 The result includes `toolChoice` when set via `.choice()` (otherwise `undefined`), and `toolOrder` when `.order()` is anything other than `'insertion'` (otherwise `undefined`). The result also has `inactiveTools` and `toolStatus`, the inactive tool names and the activation status of each tool. They are not AI SDK options, and the AI SDK ignores them in a spread. Each predicate runs once, and `activeTools`, `inactiveTools` and `toolStatus` share its result. See [Activation Reasons and Details](#activation-reasons-and-details).
+
+The `tools` of the result have the [`.defer()`](#defernames) and [`.deferWhen()`](#deferwhenname-predicate--deferwhenpredicates) rules. The `tools` are the same object as `.tools` when no `.deferWhen()` rule changes a tool.
 
 ```ts
 // Spread the whole result into generateText / streamText
@@ -1097,10 +1200,11 @@ import type { ToolStatus } from 'ai-tool-set';
 //   dynamic: boolean;
 //   reason?: string;
 //   details?: DETAILS;
+//   deferred?: boolean;
 // }
 ```
 
-A status has no `reason` or `details` key when the deciding entry has none. Only `undefined` counts as no details, so `null` and `false` are kept.
+A status has no `reason` or `details` key when the deciding entry has none. Only `undefined` counts as no details, so `null` and `false` are kept. A status has `deferred: true` when the tool is deferred, and no `deferred` key when the tool is loaded. See [Deferred Loading](#deferred-loading).
 
 ### `ActivationResult`
 

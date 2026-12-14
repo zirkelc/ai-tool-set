@@ -520,6 +520,63 @@ describe('immutable toolset', () => {
     });
   });
 
+  describe('defer / deferWhen', () => {
+    test('should accept tool names, a single name, a predicate and the record form', () => {
+      const toolSet = createToolSet({ tools: TOOLS });
+      toolSet.defer(['plain', 'calc']);
+      toolSet.defer('plain');
+      toolSet.deferWhen('cancel', () => true);
+      toolSet.deferWhen('cancel', () => undefined);
+      toolSet.deferWhen({ cancel: () => true, edit: () => false });
+    });
+
+    test('should reject unknown tool names', () => {
+      const toolSet = createToolSet({ tools: TOOLS });
+      // @ts-expect-error — 'unknown' is not in TOOLS
+      toolSet.defer(['unknown']);
+      // @ts-expect-error — 'unknown' is not in TOOLS
+      toolSet.defer('unknown');
+      // @ts-expect-error — 'unknown' is not in TOOLS
+      toolSet.deferWhen('unknown', () => true);
+      // @ts-expect-error — 'unknown' is not in TOOLS
+      toolSet.deferWhen({ unknown: () => true });
+    });
+
+    test('should type the predicate input', () => {
+      createToolSet<typeof TOOLS, MyUIMessage, { plan: string }>({ tools: TOOLS }).deferWhen(
+        'cancel',
+        ({ messages, steps, toolSetContext }) => {
+          expectTypeOf(messages).toEqualTypeOf<Array<MyUIMessage> | undefined>();
+          expectTypeOf(steps).toEqualTypeOf<Array<StepResult<typeof TOOLS>> | undefined>();
+          expectTypeOf(toolSetContext).toEqualTypeOf<{ plan: string } | undefined>();
+          return toolSetContext?.plan === 'free';
+        },
+      );
+    });
+
+    test('should reject a predicate that returns an activation result', () => {
+      const toolSet = createToolSet({ tools: TOOLS });
+      // @ts-expect-error — a defer predicate returns a boolean or undefined
+      toolSet.deferWhen('cancel', () => ({ active: true }));
+    });
+
+    test('should keep the activation sets and the details', () => {
+      const toolSet = createToolSet({ tools: TOOLS })
+        .deactivate('edit', { details: 1 })
+        .activateWhen('cancel', () => true)
+        .defer(['plain', 'edit'])
+        .deferWhen('cancel', () => true);
+      expectTypeOf<InferActiveTools<typeof toolSet>>().toEqualTypeOf<'plain' | 'calc' | 'archive'>();
+      expectTypeOf<InferInactiveTools<typeof toolSet>>().toEqualTypeOf<'edit'>();
+      expectTypeOf<InferConditionalTools<typeof toolSet>>().toEqualTypeOf<'cancel'>();
+      expectTypeOf<InferToolDetails<typeof toolSet>['edit']>().toEqualTypeOf<1>();
+    });
+
+    test('should type deferred in toolStatus as an optional boolean', () => {
+      expectTypeOf<ToolStatus['deferred']>().toEqualTypeOf<boolean | undefined>();
+    });
+  });
+
   describe('activateWhen / deactivateWhen', () => {
     test('should accept name + predicate', () => {
       const toolSet = createToolSet({ tools: TOOLS });
@@ -1104,6 +1161,24 @@ describe('mutable toolset', () => {
 
       const deactivated = toolSet.deactivate(['plain']);
       expectTypeOf(deactivated).toEqualTypeOf(toolSet);
+    });
+  });
+
+  describe('defer / deferWhen', () => {
+    test('should accept tool names and predicates and return this', () => {
+      const toolSet = createToolSet({ tools: TOOLS, mutable: true });
+      expectTypeOf(toolSet.defer(['plain'])).toEqualTypeOf(toolSet);
+      expectTypeOf(toolSet.defer('plain')).toEqualTypeOf(toolSet);
+      expectTypeOf(toolSet.deferWhen('cancel', () => true)).toEqualTypeOf(toolSet);
+      expectTypeOf(toolSet.deferWhen({ cancel: () => true })).toEqualTypeOf(toolSet);
+    });
+
+    test('should reject unknown tool names', () => {
+      const toolSet = createToolSet({ tools: TOOLS, mutable: true });
+      // @ts-expect-error — 'unknown' is not in TOOLS
+      toolSet.defer('unknown');
+      // @ts-expect-error — 'unknown' is not in TOOLS
+      toolSet.deferWhen('unknown', () => true);
     });
   });
 
