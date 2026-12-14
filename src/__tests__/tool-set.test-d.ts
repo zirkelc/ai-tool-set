@@ -1,4 +1,12 @@
-import type { InferUITool, ModelMessage, PrepareStepResult, StepResult, ToolChoice, UIMessage } from 'ai';
+import type {
+  InferUITool,
+  ModelMessage,
+  PrepareStepResult,
+  StepResult,
+  ToolChoice,
+  ToolSet as AiToolSet,
+  UIMessage,
+} from 'ai';
 import { tool } from 'ai';
 import { describe, expectTypeOf, test } from 'vitest';
 import { z } from 'zod';
@@ -606,6 +614,24 @@ describe('immutable toolset', () => {
       toolSet.deactivateWhen({ unknown: () => true });
     });
 
+    test('should accept a predicate record with a string index signature', () => {
+      // Arrange
+      const aiTools: AiToolSet = TOOLS;
+      const predicates = Object.fromEntries(Object.keys(TOOLS).map((name) => [name, () => true]));
+
+      // Act
+      const aiToolSet = createToolSet({ tools: aiTools });
+      const typedToolSet = createToolSet({ tools: TOOLS });
+
+      // Assert
+      aiToolSet.activateWhen(predicates);
+      aiToolSet.deactivateWhen(predicates);
+      aiToolSet.deferWhen(predicates);
+      typedToolSet.activateWhen(predicates);
+      typedToolSet.deactivateWhen(predicates);
+      typedToolSet.deferWhen(predicates);
+    });
+
     test('should accept predicates returning undefined', () => {
       const toolSet = createToolSet({ tools: TOOLS });
       toolSet.activateWhen('cancel', () => undefined);
@@ -1209,6 +1235,24 @@ describe('mutable toolset', () => {
       toolSet.activateWhen({ unknown: () => true });
       // @ts-expect-error — 'unknown' is not in TOOLS
       toolSet.deactivateWhen({ unknown: () => true });
+    });
+
+    test('should accept a predicate record with a string index signature', () => {
+      // Arrange
+      const aiTools: AiToolSet = TOOLS;
+      const predicates = Object.fromEntries(Object.keys(TOOLS).map((name) => [name, () => true]));
+
+      // Act
+      const aiToolSet = createToolSet({ tools: aiTools, mutable: true });
+      const typedToolSet = createToolSet({ tools: TOOLS, mutable: true });
+
+      // Assert
+      aiToolSet.activateWhen(predicates);
+      aiToolSet.deactivateWhen(predicates);
+      aiToolSet.deferWhen(predicates);
+      typedToolSet.activateWhen(predicates);
+      typedToolSet.deactivateWhen(predicates);
+      typedToolSet.deferWhen(predicates);
     });
 
     test('should accept predicates returning undefined', () => {

@@ -165,8 +165,15 @@ type DeferPredicateRecord<
   RUNTIME_CONTEXT extends Record<string, unknown>,
 > = object & { [K in keyof TOOLS & string]?: DeferPredicate<TOOLS, MESSAGE, TOOLSET_CONTEXT, RUNTIME_CONTEXT> };
 
-/** Makes a key of a predicate record that is not a tool name a type error. */
-type UnknownKeys<RECORD, TOOLS extends ToolRecord> = { [K in Exclude<keyof RECORD, keyof TOOLS>]: never };
+/**
+ * Makes a key of a predicate record that is not a tool name a type error. A record with a string index signature,
+ * for example from `Object.fromEntries()`, has no keys to check at compile time, so only the runtime check applies.
+ * Without this exception, `keyof` of such a record is `string | number`, and the `number` part is not a key of a
+ * `Record<string, Tool>` (whose `keyof` is only `string`), so every call would fail.
+ */
+type UnknownKeys<RECORD, TOOLS extends ToolRecord> = string extends keyof RECORD
+  ? unknown
+  : { [K in Exclude<keyof RECORD, keyof TOOLS>]: never };
 
 /**
  * Maps a tool name to the type of the details of its last activation entry. The map itself is the most general
